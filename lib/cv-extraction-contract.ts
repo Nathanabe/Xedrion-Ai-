@@ -111,16 +111,6 @@ function asStringItemArray(
   return out;
 }
 
-function requireStringItems<T extends Record<string, unknown>>(
-  items: T[],
-  field: string,
-  maxItems: number,
-): T[] {
-  return items
-    .filter((item) => typeof item[field] === "string" && item[field])
-    .slice(0, maxItems);
-}
-
 /**
  * Validate and normalize a parsed extraction object against the canonical
  * contract. Returns the normalized data (with `schemaVersion` forced to the
@@ -238,8 +228,6 @@ export function validateAndNormalizeCvExtraction(
     }))
     .filter((item) => item.title)
     .slice(0, 30);
-
-  void requireStringItems;
 
   const data: Record<string, unknown> = {
     schemaVersion: CV_EXTRACTION_SCHEMA_VERSION,
