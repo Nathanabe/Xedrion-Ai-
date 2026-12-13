@@ -7,6 +7,7 @@ import CareersChatCards from "@/components/CareersCards";
 import CareersPluginCard from "@/components/CareersPluginCard";
 import type { CareersCards } from "@/lib/careers-types";
 import * as XLSX from "xlsx";
+import { extractText } from "unpdf";
 
 async function chatFetch(path: string, method = "GET", body?: unknown) {
   const response = await fetch(path, {
@@ -571,7 +572,8 @@ export default function Home() {
         } else if (["txt", "md", "json"].includes(ext)) {
           prompt = [prompt, "Attached file: " + file.name, (await file.text()).slice(0, 18000)].filter(Boolean).join("\n\n");
         } else if (ext === "pdf") {
-          prompt = [prompt, "The user attached a PDF named " + file.name + ". Ask them to paste the relevant text if the PDF content is needed, because direct PDF text extraction is not configured yet."].filter(Boolean).join("\n\n");
+          const { text } = await extractText(file, { mergePages: true });
+          prompt = [prompt, "Attached PDF: " + file.name, String(text || "").slice(0, 18000)].filter(Boolean).join("\n\n");
         } else if (file.type.startsWith("image/")) {
           prompt = [prompt, "Attached image: " + file.name].filter(Boolean).join("\n\n");
         } else if (file.type.startsWith("video/")) {
