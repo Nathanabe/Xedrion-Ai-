@@ -293,32 +293,50 @@ export function extractJsonObjectText(answer: string): {
   const fenced = answer.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidates = fenced ? [fenced[1], answer] : [answer];
 
+  let sawBrace = false;
+  let firstBalanced: string | null = null;
+
   for (const candidate of candidates) {
-    const start = candidate.indexOf("{");
-    if (start < 0) continue;
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = start; i < candidate.length; i++) {
-      const ch = candidate[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
-      }
-      if (ch === '"') inString = true;
-      else if (ch === "{") depth++;
-      else if (ch === "}") {
-        depth--;
-        if (depth === 0) {
-          return { text: candidate.slice(start, i + 1), truncated: false };
+    let searchFrom = 0;
+    while (searchFrom < candidate.length) {
+      const start = candidate.indexOf("{", searchFrom);
+      if (start < 0) break;
+      sawBrace = true;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let end = -1;
+      for (let i = start; i < candidate.length; i++) {
+        const ch = candidate[i];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === "\\") escaped = true;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') inString = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            end = i;
+            break;
+          }
         }
       }
+      if (end < 0) break;
+      const slice = candidate.slice(start, end + 1);
+      if (firstBalanced === null) firstBalanced = slice;
+      try {
+        JSON.parse(slice);
+        return { text: slice, truncated: false };
+      } catch {
+        searchFrom = start + 1;
+      }
     }
-    return { text: null, truncated: true };
   }
-  return { text: null, truncated: false };
+  if (firstBalanced !== null) return { text: firstBalanced, truncated: false };
+  return { text: null, truncated: sawBrace };
 }
 
 export type CvExtractionParseResult = {
