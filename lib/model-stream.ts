@@ -1,15 +1,127 @@
 import { modelRequestHeaders, type XedrionModelConfig } from "@/lib/model-provider";
+import { CV_EXTRACTION_JSON_SCHEMA } from "@/lib/cv-extraction-contract";
 
 type ChatMessage = { role: string; content: string };
-export type ProviderFailure = { provider: string; status?: number; error?: string };
+export type ProviderFailureKind =
+  | "authentication"
+  | "invalid_request"
+  | "unsupported_capability"
+  | "rate_limit"
+  | "quota_or_billing"
+  | "timeout"
+  | "server_error"
+  | "empty_response"
+  | "incomplete_stream"
+  | "provider_error";
+export type ProviderAttemptDiagnostic = {
+  provider: string;
+  model: string;
+  status?: number;
+  errorCode?: string;
+  errorType?: string;
+  kind: ProviderFailureKind;
+  errorMessage: string;
+  elapsedMs: number;
+};
+export type ProviderFailure = {
+  provider: string;
+  model: string;
+  status?: number;
+  errorCode?: string;
+  errorType?: string;
+  kind: ProviderFailureKind;
+  errorMessage: string;
+  elapsedMs: number;
+};
 export type GenerationResult =
-  | { ok: true; text: string; provider: string; firstTokenMs: number | null; fallbackUsed: boolean }
+  | { ok: true; text: string; provider: string; model: string; firstTokenMs: number | null; fallbackUsed: boolean; truncated: boolean }
   | { ok: false; failures: ProviderFailure[]; rateLimited: boolean };
 
 class ProviderHttpError extends Error {
-  constructor(public status: number, public retryAfterSeconds: number | null, message: string) {
+  constructor(
+    public status: number,
+    public retryAfterSeconds: number | null,
+    message: string,
+    public errorCode?: string,
+    public errorType?: string,
+  ) {
     super(message);
   }
+}
+
+export function safeProviderMessage(message: string) {
+  return message
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[URL]")
+    .replace(/\bBearer\s+[^\s,;]+/gi, "[redacted]")
+    .replace(/\bxca_(?:live|test)_[A-Za-z0-9._-]+/gi, "[redacted]")
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[redacted-email]")
+    .replace(/(?<!\w)\+?\d[\d\s().-]{5,}\d(?!\w)/g, "[redacted-number]")
+    .replace(/\b(prompt|input|messages|content|cvText)\b\s*[:=]\s*[\s\S]*/i, "$1=[redacted]")
+    .slice(0, 240);
+}
+
+function getProviderErrorDetails(body: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { message: body.slice(0, 500) || "Provider rejected the request." };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { message: "Provider rejected the request." };
+  }
+  const root = parsed as Record<string, unknown>;
+  const error = root.error && typeof root.error === "object"
+    ? root.error as Record<string, unknown>
+    : root;
+  const code = typeof error.code === "string" ? error.code : undefined;
+  const type = typeof error.type === "string" ? error.type : undefined;
+  const message = typeof error.message === "string"
+    ? error.message
+    : typeof root.message === "string"
+      ? root.message
+      : "Provider rejected the request.";
+  return { code, type, message };
+}
+
+function classifyProviderFailure(
+  status: number | undefined,
+  errorCode: string | undefined,
+  errorType: string | undefined,
+  message: string,
+): ProviderFailureKind {
+  const marker = `${errorCode ?? ""} ${errorType ?? ""} ${message}`.toLowerCase();
+  if (/insufficient_quota|billing|payment_required|quota_exceeded/.test(marker)) {
+    return "quota_or_billing";
+  }
+  if (status === 401 || status === 403) return "authentication";
+  if (/unsupported|not_supported|response_format|json_schema|capability/.test(marker)) {
+    return "unsupported_capability";
+  }
+  if (status === 429) return "rate_limit";
+  if (status === 400 || status === 404 || status === 422) return "invalid_request";
+  if (status !== undefined && status >= 500) return "server_error";
+  if (/timeout|timed out|aborterror|first_token_timeout|stream_timeout/i.test(marker)) {
+    return "timeout";
+  }
+  if (/empty response|no response body/i.test(marker)) return "empty_response";
+  if (/before \[done\]|incomplete stream/i.test(marker)) return "incomplete_stream";
+  return "provider_error";
+}
+
+function getGroqCvResponseFormat(config: XedrionModelConfig) {
+  if (config.provider !== "groq") return undefined;
+  if (/^openai\/gpt-oss-(?:20b|120b)$/i.test(config.model)) {
+    return {
+      type: "json_schema",
+      json_schema: {
+        name: "hireuo_cv_extraction_v1",
+        strict: true,
+        schema: CV_EXTRACTION_JSON_SCHEMA,
+      },
+    };
+  }
+  return { type: "json_object" };
 }
 
 // Best-effort memory of providers that just failed.
@@ -36,16 +148,21 @@ async function streamOne(
   options: {
     firstTokenMs: number;
     totalMs: number;
+    deadlineAt?: number;
     reasoning?: "low" | "medium";
     onDelta?: (text: string) => void;
+    structuredOutput?: "cv_extraction";
   },
-): Promise<{ text: string; firstTokenMs: number | null }> {
+): Promise<{ text: string; firstTokenMs: number | null; truncated: boolean }> {
   const startedAt = Date.now();
   const controller = new AbortController();
 
+  const firstTokenWaitMs = options.deadlineAt
+    ? Math.max(1, Math.min(options.firstTokenMs, options.deadlineAt - Date.now()))
+    : options.firstTokenMs;
   let timer = setTimeout(
     () => controller.abort(new Error("first_token_timeout")),
-    options.firstTokenMs,
+    firstTokenWaitMs,
   );
 
   try {
@@ -56,6 +173,11 @@ async function streamOne(
       messages,
       stream: true,
     };
+
+    if (options.structuredOutput === "cv_extraction") {
+      const responseFormat = getGroqCvResponseFormat(config);
+      if (responseFormat) body.response_format = responseFormat;
+    }
 
     // Lower hidden "thinking" time on Groq's gpt-oss models.
     if (options.reasoning && config.provider === "groq" && /gpt-oss/i.test(config.model)) {
@@ -72,11 +194,14 @@ async function streamOne(
     if (!response.ok) {
       const errorText = (await response.text().catch(() => "")).slice(0, 500);
       const retryAfter = Number(response.headers.get("retry-after"));
+      const errorDetails = getProviderErrorDetails(errorText);
 
       throw new ProviderHttpError(
         response.status,
         Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null,
-        errorText,
+        errorDetails.message,
+        errorDetails.code,
+        errorDetails.type,
       );
     }
 
@@ -92,6 +217,7 @@ async function streamOne(
     let emitted = 0;
     let firstTokenMs: number | null = null;
     let finished = false;
+    let finishReason: string | null = null;
 
     // Process one SSE data line. Returns true only when [DONE] is received.
     const processLine = (rawLine: string): boolean => {
@@ -108,8 +234,8 @@ async function streamOne(
       }
 
       let json: {
-        choices?: Array<{ delta?: { content?: unknown } }>;
-        error?: { message?: string };
+        choices?: Array<{ delta?: { content?: unknown }; finish_reason?: unknown }>;
+        error?: string | { code?: unknown; type?: unknown; message?: unknown };
       };
 
       try {
@@ -119,10 +245,13 @@ async function streamOne(
       }
 
       if (json.error) {
-        throw new Error(json.error.message || "Provider error");
+        const providerError = typeof json.error === "string" ? json.error : json.error.message;
+        throw new Error(typeof providerError === "string" ? providerError : "Provider error");
       }
 
-      const delta = json.choices?.[0]?.delta?.content;
+      const choice = json.choices?.[0];
+      if (typeof choice?.finish_reason === "string") finishReason = choice.finish_reason;
+      const delta = choice?.delta?.content;
 
       if (typeof delta !== "string" || !delta) {
         return false;
@@ -137,9 +266,12 @@ async function streamOne(
           firstTokenMs = Date.now() - startedAt;
 
           clearTimeout(timer);
+          const remainingMs = options.deadlineAt
+            ? Math.max(1, options.deadlineAt - Date.now())
+            : options.totalMs;
           timer = setTimeout(
             () => controller.abort(new Error("stream_timeout")),
-            options.totalMs,
+            Math.min(options.totalMs, remainingMs),
           );
         }
 
@@ -196,7 +328,7 @@ async function streamOne(
       // A failed provider's partial answer is therefore never emitted.
       options.onDelta?.(text);
 
-      return { text, firstTokenMs };
+      return { text, firstTokenMs, truncated: finishReason === "length" };
     } finally {
       reader.releaseLock();
     }
@@ -214,23 +346,40 @@ export async function generateWithFailover(
   configs: XedrionModelConfig[],
   messages: ChatMessage[],
   maxTokens: number,
-  options: { reasoning?: "low" | "medium"; onDelta?: (text: string) => void } = {},
+  options: {
+    reasoning?: "low" | "medium";
+    onDelta?: (text: string) => void;
+    structuredOutput?: "cv_extraction";
+    firstTokenMs?: number;
+    totalMs?: number;
+    deadlineAt?: number;
+    requestId?: string;
+    documentId?: string;
+  } = {},
 ): Promise<GenerationResult> {
   const ordered = orderByHealth(configs);
   const failures: ProviderFailure[] = [];
 
   for (let index = 0; index < ordered.length; index++) {
     const config = ordered[index];
+    const remainingMs = options.deadlineAt
+      ? options.deadlineAt - Date.now()
+      : Number.POSITIVE_INFINITY;
+    if (remainingMs <= 0) break;
     const isLast = index === ordered.length - 1;
 
-    const firstTokenMs = isLast ? 25_000 : index === 0 ? 8_000 : 15_000;
+    const firstTokenMs = options.firstTokenMs
+      ?? Math.min(isLast ? 25_000 : index === 0 ? 8_000 : 15_000, remainingMs);
+    const startedAt = Date.now();
 
     try {
       const result = await streamOne(config, messages, maxTokens, {
         firstTokenMs,
-        totalMs: 90_000,
+        totalMs: options.totalMs ?? 90_000,
+        deadlineAt: options.deadlineAt,
         reasoning: options.reasoning,
         onDelta: options.onDelta,
+        structuredOutput: options.structuredOutput,
       });
 
       cooldownUntil.delete(config.provider);
@@ -239,18 +388,30 @@ export async function generateWithFailover(
         ok: true,
         text: result.text,
         provider: config.provider,
+        model: config.model,
         firstTokenMs: result.firstTokenMs,
         fallbackUsed: config.provider !== configs[0]?.provider,
+        truncated: result.truncated,
       };
     } catch (error) {
       const status = error instanceof ProviderHttpError ? error.status : undefined;
       const message = error instanceof Error ? error.message : "Request failed";
-
-      failures.push({
+      const failure: ProviderFailure = {
         provider: config.provider,
+        model: config.model,
         status,
-        error: message.slice(0, 200),
-      });
+        ...(error instanceof ProviderHttpError && error.errorCode ? { errorCode: error.errorCode } : {}),
+        ...(error instanceof ProviderHttpError && error.errorType ? { errorType: error.errorType } : {}),
+        kind: classifyProviderFailure(
+          status,
+          error instanceof ProviderHttpError ? error.errorCode : undefined,
+          error instanceof ProviderHttpError ? error.errorType : undefined,
+          message,
+        ),
+        errorMessage: message,
+        elapsedMs: Date.now() - startedAt,
+      };
+      failures.push(failure);
 
       const retryMs =
         error instanceof ProviderHttpError && error.retryAfterSeconds
@@ -262,9 +423,20 @@ export async function generateWithFailover(
       console.error(
         "Xedrion provider failed; trying next provider",
         JSON.stringify({
+          stage: "provider_request",
+          requestId: options.requestId,
+          documentId: options.documentId,
+          schemaVersion: options.structuredOutput === "cv_extraction"
+            ? "hireuo-cv-extraction/v1"
+            : undefined,
           provider: config.provider,
+          model: config.model,
           status,
-          error: message.slice(0, 200),
+          errorCode: failure.errorCode,
+          errorType: failure.errorType,
+          failureKind: failure.kind,
+          errorMessage: safeProviderMessage(message),
+          elapsedMs: failure.elapsedMs,
         }),
       );
     }
