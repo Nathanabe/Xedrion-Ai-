@@ -27,6 +27,28 @@ type CvExtractionDiagnostics = {
   jsonParsed: boolean | null;
   schemaValidated: boolean;
   validationErrors: string[];
+  attempts: CvExtractionAttempt[];
+};
+
+type CvExtractionAttempt = {
+  phase: "initial" | "repair";
+  provider: string;
+  model: string;
+  outcome: "response_received" | "provider_error";
+  status?: number;
+  errorCode?: string;
+  kind?: string;
+  elapsedMs: number;
+  responseLength?: number;
+  responseTruncated?: boolean;
+  parseStage?: string;
+  jsonParsed?: boolean;
+  schemaValidated?: boolean;
+  validationErrors?: string[];
+  responseShape?: {
+    populatedScalarCount: number;
+    listCounts: Record<string, number>;
+  } | null;
 };
 
 type CvProviderAttempt = ProviderAttemptDiagnostic;
@@ -91,6 +113,37 @@ function parseDiagnostic(
   };
 }
 
+function extractionResponseShape(parsed: CvExtractionParseResult) {
+  const data = parsed.data;
+  if (!data) return null;
+  const scalarKeys = [
+    "fullName",
+    "headline",
+    "email",
+    "phone",
+    "location",
+    "summary",
+    "careerObjective",
+  ];
+  const listKeys = [
+    "workExperience",
+    "education",
+    "skills",
+    "certifications",
+    "projects",
+    "languages",
+    "awards",
+    "activities",
+  ];
+  return {
+    populatedScalarCount: scalarKeys.filter((key) => Boolean(data[key])).length,
+    listCounts: Object.fromEntries(listKeys.map((key) => [
+      key,
+      Array.isArray(data[key]) ? (data[key] as unknown[]).length : 0,
+    ])),
+  };
+}
+
 export async function runCvExtraction(input: {
   cvText: string;
   requestId?: string;
@@ -109,6 +162,7 @@ export async function runCvExtraction(input: {
     jsonParsed: null,
     schemaValidated: false,
     validationErrors: [],
+    attempts: [],
   };
   const modelConfigs = getXedrionModelConfigs();
   reportStage({
@@ -162,6 +216,16 @@ export async function runCvExtraction(input: {
       providerHttpStatus: [...first.failures].reverse().find((item) => item.status)?.status,
       providerErrorCode: [...first.failures].reverse().find((item) => item.errorCode)?.errorCode,
       validationErrors: providerFailureErrors(attempts),
+      attempts: attempts.map((attempt) => ({
+        phase: "initial",
+        provider: attempt.provider,
+        model: attempt.model,
+        outcome: "provider_error",
+        status: attempt.status,
+        errorCode: attempt.errorCode,
+        kind: attempt.kind,
+        elapsedMs: attempt.elapsedMs,
+      })),
     };
     reportStage(diagnostics, "failed");
     return {
@@ -185,10 +249,25 @@ export async function runCvExtraction(input: {
   };
   reportStage(diagnostics, "complete");
   const parsed = parseCvExtractionAnswer(first.text);
+  const firstAttempt: CvExtractionAttempt = {
+    phase: "initial",
+    provider: first.provider,
+    model: first.model,
+    outcome: "response_received",
+    elapsedMs: Date.now() - startedAt,
+    responseLength: first.text.length,
+    responseTruncated: first.truncated,
+    parseStage: parsed.stage,
+    jsonParsed: parsed.jsonParsed,
+    schemaValidated: parsed.schemaValidated,
+    validationErrors: parsed.errors,
+    responseShape: extractionResponseShape(parsed),
+  };
   diagnostics = {
     ...diagnostics,
     ...parseDiagnostic(parsed, first.truncated),
     elapsedMs: Date.now() - startedAt,
+    attempts: [firstAttempt],
   };
   reportStage(diagnostics, parsed.ok ? "validated" : "validation_failed");
   if (parsed.ok) {
@@ -239,6 +318,19 @@ export async function runCvExtraction(input: {
       jsonParsed: parsed.jsonParsed,
       schemaValidated: parsed.schemaValidated,
       validationErrors: providerFailureErrors(attempts),
+      attempts: [
+        firstAttempt,
+        ...attempts.map((attempt) => ({
+          phase: "repair" as const,
+          provider: attempt.provider,
+          model: attempt.model,
+          outcome: "provider_error" as const,
+          status: attempt.status,
+          errorCode: attempt.errorCode,
+          kind: attempt.kind,
+          elapsedMs: attempt.elapsedMs,
+        })),
+      ],
     };
     reportStage(diagnostics, "failed");
     return {
@@ -252,6 +344,20 @@ export async function runCvExtraction(input: {
   }
 
   const reparsed = parseCvExtractionAnswer(second.text);
+  const repairAttempt: CvExtractionAttempt = {
+    phase: "repair",
+    provider: second.provider,
+    model: second.model,
+    outcome: "response_received",
+    elapsedMs: Date.now() - startedAt,
+    responseLength: second.text.length,
+    responseTruncated: second.truncated,
+    parseStage: reparsed.stage,
+    jsonParsed: reparsed.jsonParsed,
+    schemaValidated: reparsed.schemaValidated,
+    validationErrors: reparsed.errors,
+    responseShape: extractionResponseShape(reparsed),
+  };
   diagnostics = {
     ...diagnostics,
     provider: second.provider,
@@ -259,6 +365,7 @@ export async function runCvExtraction(input: {
     elapsedMs: Date.now() - startedAt,
     responseReceived: true,
     ...parseDiagnostic(reparsed, second.truncated),
+    attempts: [firstAttempt, repairAttempt],
   };
   reportStage(diagnostics, reparsed.ok ? "repaired_and_validated" : "repair_validation_failed");
   if (reparsed.ok) {
