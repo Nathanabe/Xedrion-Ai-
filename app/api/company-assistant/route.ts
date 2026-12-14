@@ -140,6 +140,7 @@ export async function POST(request: NextRequest) {
             jsonParsed: result.diagnostics.jsonParsed,
             schemaValidated: result.diagnostics.schemaValidated,
             validationErrors: result.diagnostics.validationErrors,
+            attempts: result.diagnostics.attempts,
             elapsedMs: result.diagnostics.elapsedMs,
           },
           ...(requestId ? { requestId } : {}),
