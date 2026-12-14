@@ -58,7 +58,7 @@ export async function runCvExtraction(input: {
     };
   }
 
-  let parsed: CvExtractionParseResult = parseCvExtractionAnswer(first.text);
+  const parsed: CvExtractionParseResult = parseCvExtractionAnswer(first.text);
   let repaired = false;
 
   if (!parsed.ok) {
