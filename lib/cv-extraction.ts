@@ -254,7 +254,6 @@ export async function runCvExtraction(input: {
   const reparsed = parseCvExtractionAnswer(second.text);
   diagnostics = {
     ...diagnostics,
-    stage: reparsed.stage,
     provider: second.provider,
     model: second.model,
     elapsedMs: Date.now() - startedAt,
