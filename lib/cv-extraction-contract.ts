@@ -3,6 +3,127 @@ export const SUPPORTED_CV_EXTRACTION_SCHEMA_VERSIONS = [
   CV_EXTRACTION_SCHEMA_VERSION,
 ] as const;
 
+const nullableString = { type: ["string", "null"] };
+const stringArray = { type: "array", items: { type: "string" } };
+const objectSchema = (
+  properties: Record<string, unknown>,
+): Record<string, unknown> => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
+
+export const CV_EXTRACTION_JSON_SCHEMA = objectSchema({
+  schemaVersion: { type: "string", enum: [CV_EXTRACTION_SCHEMA_VERSION] },
+  fullName: nullableString,
+  headline: nullableString,
+  email: nullableString,
+  phone: nullableString,
+  country: nullableString,
+  state: nullableString,
+  city: nullableString,
+  location: nullableString,
+  linkedinUrl: nullableString,
+  githubUrl: nullableString,
+  portfolioUrl: nullableString,
+  websiteUrl: nullableString,
+  otherLinks: stringArray,
+  summary: nullableString,
+  careerObjective: nullableString,
+  specializations: stringArray,
+  yearsExperience: { type: ["integer", "null"], minimum: 0, maximum: 80 },
+  workExperience: {
+    type: "array",
+    items: objectSchema({
+      company: nullableString,
+      title: nullableString,
+      employmentType: nullableString,
+      location: nullableString,
+      startDate: nullableString,
+      endDate: nullableString,
+      isCurrent: { type: "boolean" },
+      responsibilities: nullableString,
+      achievements: nullableString,
+      technologies: stringArray,
+    }),
+  },
+  education: {
+    type: "array",
+    items: objectSchema({
+      institution: nullableString,
+      degree: nullableString,
+      qualification: nullableString,
+      fieldOfStudy: nullableString,
+      startDate: nullableString,
+      endDate: nullableString,
+      grade: nullableString,
+      achievements: nullableString,
+    }),
+  },
+  skills: {
+    type: "array",
+    items: objectSchema({
+      name: nullableString,
+      category: nullableString,
+      proficiency: nullableString,
+      evidence: nullableString,
+    }),
+  },
+  certifications: {
+    type: "array",
+    items: objectSchema({
+      name: nullableString,
+      issuer: nullableString,
+      issueDate: nullableString,
+      expirationDate: nullableString,
+      credentialId: nullableString,
+      credentialUrl: nullableString,
+    }),
+  },
+  projects: {
+    type: "array",
+    items: objectSchema({
+      name: nullableString,
+      description: nullableString,
+      role: nullableString,
+      technologies: stringArray,
+      startDate: nullableString,
+      endDate: nullableString,
+      url: nullableString,
+      githubUrl: nullableString,
+      achievements: nullableString,
+    }),
+  },
+  languages: {
+    type: "array",
+    items: objectSchema({
+      name: nullableString,
+      proficiency: nullableString,
+    }),
+  },
+  awards: {
+    type: "array",
+    items: objectSchema({
+      name: nullableString,
+      issuer: nullableString,
+      date: nullableString,
+      description: nullableString,
+    }),
+  },
+  activities: {
+    type: "array",
+    items: objectSchema({
+      kind: nullableString,
+      title: nullableString,
+      organization: nullableString,
+      date: nullableString,
+      description: nullableString,
+      url: nullableString,
+    }),
+  },
+});
+
 export type CvExtractionValidation = {
   ok: boolean;
   data: Record<string, unknown> | null;
@@ -344,6 +465,10 @@ export type CvExtractionParseResult = {
   data: Record<string, unknown> | null;
   errors: string[];
   truncated: boolean;
+  stage: "json_extraction" | "json_parse" | "schema_validation" | "semantic_validation" | "complete";
+  jsonParsed: boolean;
+  schemaValidated: boolean;
+  responseLength: number;
 };
 
 export function parseCvExtractionAnswer(answer: string): CvExtractionParseResult {
@@ -354,17 +479,37 @@ export function parseCvExtractionAnswer(answer: string): CvExtractionParseResult
       data: null,
       errors: [truncated ? "truncated_json" : "no_json_object"],
       truncated,
+      stage: "json_extraction",
+      jsonParsed: false,
+      schemaValidated: false,
+      responseLength: answer.length,
     };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { ok: false, data: null, errors: ["invalid_json"], truncated: false };
+    return {
+      ok: false,
+      data: null,
+      errors: ["invalid_json"],
+      truncated: false,
+      stage: "json_parse",
+      jsonParsed: false,
+      schemaValidated: false,
+      responseLength: answer.length,
+    };
   }
   const validated = validateAndNormalizeCvExtraction(parsed);
   if (!validated.ok) {
-    return { ...validated, truncated: false };
+    return {
+      ...validated,
+      truncated: false,
+      stage: "schema_validation",
+      jsonParsed: true,
+      schemaValidated: false,
+      responseLength: answer.length,
+    };
   }
   if (isEmptyCvExtraction(validated.data as Record<string, unknown>)) {
     return {
@@ -372,9 +517,22 @@ export function parseCvExtractionAnswer(answer: string): CvExtractionParseResult
       data: validated.data,
       errors: ["empty_extraction"],
       truncated: false,
+      stage: "semantic_validation",
+      jsonParsed: true,
+      schemaValidated: true,
+      responseLength: answer.length,
     };
   }
-  return { ok: true, data: validated.data, errors: [], truncated: false };
+  return {
+    ok: true,
+    data: validated.data,
+    errors: [],
+    truncated: false,
+    stage: "complete",
+    jsonParsed: true,
+    schemaValidated: true,
+    responseLength: answer.length,
+  };
 }
 
 const SCHEMA_DESCRIPTION = [
