@@ -32,7 +32,7 @@ export const CV_EXTRACTION_JSON_SCHEMA = objectSchema({
   summary: nullableString,
   careerObjective: nullableString,
   specializations: stringArray,
-  yearsExperience: { type: ["integer", "null"], minimum: 0, maximum: 80 },
+  yearsExperience: { type: ["integer", "null"] },
   workExperience: {
     type: "array",
     items: objectSchema({
