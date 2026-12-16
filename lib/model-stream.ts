@@ -1,7 +1,12 @@
 import { modelRequestHeaders, type XedrionModelConfig } from "@/lib/model-provider";
 import { CV_EXTRACTION_JSON_SCHEMA } from "@/lib/cv-extraction-contract";
 
-type ChatMessage = { role: string; content: string };
+export type ChatContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+export type ChatMessage = { role: string; content: string | ChatContentPart[] };
+
 export type ProviderFailureKind =
   | "authentication"
   | "invalid_request"
@@ -13,6 +18,7 @@ export type ProviderFailureKind =
   | "empty_response"
   | "incomplete_stream"
   | "provider_error";
+
 export type ProviderAttemptDiagnostic = {
   provider: string;
   model: string;
@@ -23,6 +29,7 @@ export type ProviderAttemptDiagnostic = {
   errorMessage: string;
   elapsedMs: number;
 };
+
 export type ProviderFailure = {
   provider: string;
   model: string;
@@ -32,10 +39,18 @@ export type ProviderFailure = {
   kind: ProviderFailureKind;
   errorMessage: string;
   elapsedMs: number;
-};
-export type GenerationResult =
+};export type GenerationResult =
   | { ok: true; text: string; provider: string; model: string; firstTokenMs: number | null; fallbackUsed: boolean; truncated: boolean }
   | { ok: false; failures: ProviderFailure[]; rateLimited: boolean };
+
+/** True when any message carries an image part. */
+export function hasImageContent(messages: ChatMessage[]): boolean {
+  return messages.some(
+    (message) =>
+      Array.isArray(message.content) &&
+      message.content.some((part) => part.type === "image_url"),
+  );
+}
 
 class ProviderHttpError extends Error {
   constructor(

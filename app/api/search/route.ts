@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getDb, isDbConfigured } from "@/lib/db";
 import { getCachedAnswer, incrementCacheHit, saveCachedAnswer } from "@/lib/answer-cache";
-import { getXedrionModelConfigs } from "@/lib/model-provider";
+import { getXedrionModelConfigs, getXedrionVisionModelConfigs } from "@/lib/model-provider";
 import { generateWithFailover } from "@/lib/model-stream";
 import { buildTaskProfileSummary, buildUniversalTaskInstructions, classifyXedrionTask } from "@/lib/task-intelligence";
 import { detectSportsCategory, fetchStructuredSportsData } from "@/lib/sports-data";
 import { verifyUser } from "@/lib/auth-server";
 import { preparePluginToolMessages } from "@/lib/plugin-tool-orchestrator";
 import { getCareersChatContext } from "@/lib/careers-chat";
-
+import { validateImageInputs, toOpenAiContentParts } from "@/lib/image-input";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -546,7 +546,15 @@ export async function POST(request: NextRequest) {
     const body: unknown = await request.json();
     if (!body || typeof body !== "object") return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
     const input = body as Record<string, unknown>;
-    const query = typeof input.query === "string" ? input.query.trim() : "";
+
+    // Optional picture input: validated base64 data URLs only.
+    const imageCheck = validateImageInputs(input.images);
+    if (!imageCheck.ok) return NextResponse.json({ error: imageCheck.error }, { status: 400 });
+    const images = imageCheck.images;
+    const hasImages = images.length > 0;
+
+    const typedQuery = typeof input.query === "string" ? input.query.trim() : "";
+    const query = typedQuery || (hasImages ? "Describe the attached image and explain what it shows." : "");
     const wantsStream = input.stream === true;
     const requestedMode = typeof input.responseMode === "string" ? input.responseMode : "normal";
     const allowedModes = new Set(["normal", "essay", "article", "report", "business_proposal", "professional_letter", "code"]);
@@ -569,7 +577,7 @@ export async function POST(request: NextRequest) {
     const thanksTalk = /^(ok(ay)?[ ,]+)?(thanks?( you)?( (a lot|so much|very much))?|thank you( (so|very) much)?|cheers)[!.?\s]*$/i;
     const byeTalk = /^(bye|goodbye|good night|see you|see ya)[!.?\s]*$/i;
     const ackTalk = /^(ok(ay)?|cool|great|nice|got it|alright|perfect|no problem|sure)[!.?\s]*$/i;
-    if (thanksTalk.test(query) || byeTalk.test(query) || ackTalk.test(query)) {
+    if (!hasImages && (thanksTalk.test(query) || byeTalk.test(query) || ackTalk.test(query))) {
       const answer = byeTalk.test(query) ? "Goodbye! Come back any time." : thanksTalk.test(query) ? "You're welcome! Let me know if there's anything else I can help with." : "Glad that helps! What would you like to do next?";
       return NextResponse.json({ answer, sources: [], cached: false, answerMode: "small_talk" });
     }
@@ -593,9 +601,7 @@ export async function POST(request: NextRequest) {
     const cacheQuery = "xedrion-answer-only-v8:" + responseMode + ": " + query;
     const canUseDb = isDbConfigured();
     // Never answer time-sensitive questions from a saved response: retrieve fresh sources every time.
-    // const cached = canUseDb && !conversation.length && !needsWebSearch ? await getCachedAnswer(cacheQuery) : null;
-    // Careers answers are personal and live, so they never come from (or go into) the shared answer cache.
-    const cached = canUseDb && !conversation.length && !needsWebSearch && !careers ? await getCachedAnswer(cacheQuery) : null;
+    const cached = canUseDb && !conversation.length && !needsWebSearch && !careers && !hasImages ? await getCachedAnswer(cacheQuery) : null;
     if (cached) {
       await incrementCacheHit(cacheQuery);
       return NextResponse.json({ answer: responseMode === "code" ? cached.answer : cleanAnswerText(cached.answer), sources: [], cached: true });
@@ -814,10 +820,14 @@ export async function POST(request: NextRequest) {
       : adviceDepth === "personal_business" ? 1000
       : adviceDepth === "standard" ? 700
       : 1800;
-    const modelConfigs = getXedrionModelConfigs();
+
+    // Picture requests use only vision-capable providers; text requests keep the normal failover chain.
+    const modelConfigs = hasImages ? getXedrionVisionModelConfigs() : getXedrionModelConfigs();
     if (!modelConfigs.length) {
       return NextResponse.json({
-        error: "No AI provider is configured. Add GROQ_API_KEY and optionally OPENROUTER_API_KEY for free Qwen backup.",
+        error: hasImages
+          ? "Image understanding is not configured. Add GEMINI_API_KEY (or a vision model for another provider) to enable pictures."
+          : "No AI provider is configured. Add GROQ_API_KEY and optionally OPENROUTER_API_KEY for free Qwen backup.",
         sources,
       }, { status: 503 });
     }
@@ -844,7 +854,7 @@ export async function POST(request: NextRequest) {
     const context = sources.slice(0, 8).map((source, index) =>
       "[" + (index + 1) + "] " + source.title.slice(0, 180) + (source.datePublished ? "\nPublished: " + source.datePublished : "") + "\nURL: " + source.url + "\n" + (source.snippet || "").slice(0, 700)
     ).join("\n\n");
-
+    
     const messages = [
       {
         role: "system",
@@ -858,9 +868,20 @@ export async function POST(request: NextRequest) {
       },
     ];
 
+    // Picture requests: attach the images to the last user message. Plugin tools are skipped for these.
+    const imageNote = "\n\nThe user attached " + images.length + " image" + (images.length === 1 ? "" : "s") + " to this message. Examine them carefully and answer from what is actually visible. If something is unclear or cannot be determined from the image, say so instead of guessing. Acknowledge the image naturally in your answer.";
+    const visionMessages = hasImages
+      ? messages.map((m, i) =>
+          i === messages.length - 1
+            ? { ...m, content: toOpenAiContentParts(m.content + imageNote, images) }
+            : m,
+        )
+      : messages;
+
     // Automatic plugin tool-calling. Signed-in users only; any failure falls back to ordinary generation.
     let pluginToolsUsed = false;
     const withPluginTools = async () => {
+      if (hasImages) return visionMessages;
       try {
         const user = await verifyUser(request);
         if (!user?.userId) return messages;
@@ -890,9 +911,6 @@ export async function POST(request: NextRequest) {
     });
     const finalize = async (text: string) => {
       const finalAnswer = responseMode === "code" ? text.trim() : cleanAnswerText(text);
-      // if (canUseDb && !needsWebSearch && !pluginToolsUsed) await saveCachedAnswer(cacheQuery, finalAnswer, mergeSources(sources).slice(0, 8), 12);
-      // Careers answers are personal, so like plugin-tool answers they are never cached.
-      if (canUseDb && !needsWebSearch && !pluginToolsUsed && !careers) await saveCachedAnswer(cacheQuery, finalAnswer, mergeSources(sources).slice(0, 8), 12);
       return finalAnswer;
     };
 

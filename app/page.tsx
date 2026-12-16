@@ -72,6 +72,38 @@ type ResponseMode = "normal" | "essay" | "article" | "report" | "business_propos
 
 const quickGreeting = /^(hi|hello|hey|good morning|good afternoon|good evening|how are you)[!.?\s]*$/i;
 
+// Picture input: photos are resized in the browser and sent to /api/search as JPEG data URLs.
+const MAX_IMAGE_EDGE = 1600;
+const MAX_IMAGE_DATA_URL_CHARS = 5_300_000;
+
+async function prepareImageDataUrl(file: File): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error("This image could not be read. Try a JPEG or PNG photo."));
+      element.src = objectUrl;
+    });
+    const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(image.naturalWidth, image.naturalHeight));
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This browser could not process the image.");
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+    if (dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) throw new Error("This image is too large. Please try a smaller one.");
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 function isFileGenerationIntent(prompt: string) {
   const text = prompt.trim().toLowerCase();
   const fileType = /\b(cv|resume|résumé|pdf|word|docx|excel|xlsx|spreadsheet|powerpoint|pptx|csv|markdown|txt|json|document|file|budget spreadsheet)\b/i;
@@ -150,6 +182,7 @@ export default function Home() {
   const [actionNotice, setActionNotice] = useState("");
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
   const [attachment, setAttachment] = useState<File | null>(null);
+  const [attachmentPreview, setAttachmentPreview] = useState("");
   const cameraInput = useRef<HTMLInputElement>(null);
   const photoInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -242,6 +275,14 @@ export default function Home() {
     try { localStorage.setItem("xedrion-pinned-chats", JSON.stringify(pinnedChatIds)); } catch { /* browser storage may be unavailable */ }
   }, [pinnedChatIds]);
 
+  // Thumbnail for an attached picture, shown next to the file name before sending.
+  useEffect(() => {
+    if (!attachment || !attachment.type.startsWith("image/")) { setAttachmentPreview(""); return; }
+    const url = URL.createObjectURL(attachment);
+    setAttachmentPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [attachment]);
+
   const syncAccount = useCallback(async () => {
     try {
       const response = await fetch("/api/auth/session", {
@@ -323,7 +364,7 @@ export default function Home() {
       // Browser storage may be unavailable.
     }
   }, []);
-
+  
   async function loadChats() {
     try {
       const payload = await chatFetch("/api/chats");
@@ -406,7 +447,7 @@ export default function Home() {
     setAttachment(null);
   }
 
-  async function search(event?: FormEvent, preset?: string) {
+  async function search(event?: FormEvent, preset?: string, images?: string[]) {
     event?.preventDefault();
     const q = (preset ?? query).trim();
     if (!q || loading || showVideoGate) return;
@@ -414,7 +455,7 @@ export default function Home() {
     setPromptCount(nextPromptCount);
     try { localStorage.setItem("xedrion-prompt-count", String(nextPromptCount)); } catch {}
     const priorMessages = messages.slice(-16);
-    setMessages((items) => [...items, { role: "user", content: q }]);
+    setMessages((items) => [...items, { role: "user", content: q, ...(images?.length ? { imageUrl: images[0] } : {}) }]);
     setQuery(""); setLoading(true); setError(""); setResult(null); setActiveView("Search");
     let chatId = activeChatId;
     if (hasAccount && !chatId) {
@@ -430,10 +471,10 @@ export default function Home() {
     }
     try {
       let data: SearchResult;
-      if (quickGreeting.test(q)) {
+      if (!images?.length && quickGreeting.test(q)) {
         data = { answer: /good morning/i.test(q) ? "Good morning! ☀️ How can I help you today?" : "Hello! 👋 What would you like to explore?", sources: [] };
       } else {
-        const response = await fetch("/api/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: q, responseMode, conversation: priorMessages.map((m) => ({ role: m.role, content: m.content })) }) });
+        const response = await fetch("/api/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: q, responseMode, ...(images?.length ? { images } : {}), conversation: priorMessages.map((m) => ({ role: m.role, content: m.content })) }) });
         const payload = await response.json() as SearchResult & { error?: string };
         data = payload;
         if (!response.ok) throw new Error(payload.error || "I couldn't complete that search. Please try again.");
@@ -575,7 +616,13 @@ export default function Home() {
           const { text } = await extractText(file, { mergePages: true });
           prompt = [prompt, "Attached PDF: " + file.name, String(text || "").slice(0, 18000)].filter(Boolean).join("\n\n");
         } else if (file.type.startsWith("image/")) {
-          prompt = [prompt, "Attached image: " + file.name].filter(Boolean).join("\n\n");
+          // Pictures go to the vision model: resize in the browser, then send with the question.
+          if (loading || showVideoGate) return;
+          const dataUrl = await prepareImageDataUrl(file);
+          setAttachment(null);
+          setQuery("");
+          void search(undefined, prompt || "Describe this image.", [dataUrl]);
+          return;
         } else if (file.type.startsWith("video/")) {
           prompt = [prompt, "Attached video: " + file.name].filter(Boolean).join("\n\n");
         } else {
@@ -747,8 +794,7 @@ export default function Home() {
     setTopActionsOpen(false);
     setActionNotice("Chat deleted.");
   }
-
-
+  
   async function pluginRequest(path: string, method = "GET", body?: unknown) {
     const response = await fetch(path, {
       method,
@@ -1026,8 +1072,7 @@ export default function Home() {
 
   // Keep the AI search workspace available to guests. Central Xedruo authentication
   // enables account-linked features, but must never block the core search interface.
-
-  return (
+    return (
     <main className={`app-shell ${menuOpen ? "menu-open" : ""}`}>
       <header className="topbar">
         <div className="brand-area brand-area-stacked">
@@ -1215,7 +1260,7 @@ export default function Home() {
             </div>
             {toolMode === "file" && <div className="file-options"><input aria-label="File title" value={fileTitle} onChange={(e) => setFileTitle(e.target.value)} placeholder="File title" /><select aria-label="File format" value={fileFormat} onChange={(e) => setFileFormat(e.target.value as FileFormat)}><option value="pdf">PDF</option><option value="xlsx">Excel (.xlsx)</option><option value="docx">Word (.docx)</option><option value="pptx">PowerPoint (.pptx)</option><option value="csv">CSV</option><option value="txt">TXT</option><option value="md">Markdown</option><option value="json">JSON</option></select></div>}<button className="send-button" type="button" onClick={() => { if (toolMode === "search" || toolMode === "image") void submitComposer(); else void runMediaTool(); }} disabled={(!query.trim() && !attachment) || loading || toolLoading} aria-label={toolMode === "search" ? "Send message" : "Generate"}>{loading || toolLoading ? <span className="spinner" /> : <span>↑</span>}</button>
           </div>
-          {attachment && <div className="attachment-chip"><span>📎</span><span>{attachment.name}</span><button type="button" aria-label="Remove attachment" onClick={() => setAttachment(null)}>×</button></div>}
+          {attachment && <div className="attachment-chip">{attachmentPreview ? <img src={attachmentPreview} alt="Attached picture preview" style={{ width: "40px", height: "40px", objectFit: "cover", borderRadius: "6px" }} /> : <span>📎</span>}<span>{attachment.name}</span><button type="button" aria-label="Remove attachment" onClick={() => setAttachment(null)}>×</button></div>}
         </form>
 
         {toolError && <div className="notice error"><strong>Tool could not finish</strong><p>{toolError}</p></div>}
@@ -1230,9 +1275,8 @@ export default function Home() {
             const previousUserPrompt = message.role === "assistant" ? [...messages.slice(0, index)].reverse().find((item) => item.role === "user")?.content || "" : "";
             const documentResponse = message.role === "assistant" && message.content.length > 500 && (Boolean(message.responseMode && message.responseMode !== "normal" && message.responseMode !== "code") || /\b(essay|article|report|proposal|business plan|research paper|formal letter|application letter|speech|memo|assignment|write-up)\b/i.test(previousUserPrompt));
             return <div className="response-wrap" key={index}>
-            {message.role === "user" ? <><div className="user-question"><p>{message.content}</p></div></> :
-            <div className="assistant-response"><div className="response-body"><div className="answer-text">{renderAnswer(message.content, documentResponse, () => void copyAnswer(message.content), message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))}</div>{message.imageUrl && <div className="generated-media"><img src={message.imageUrl} alt="Image generated by Xedrion AI" /><a className="tool-button" href={message.imageUrl} download="xedrion-image.png">Download image</a></div>}{message.downloadUrl && <div className="generated-media"><a className="tool-button" href={message.downloadUrl} download={message.downloadName || "xedrion-analysis.xlsx"}>Download generated file</a></div>}{message.careers && <CareersChatCards cards={message.careers} />}
-              <div className="response-actions"><button onClick={() => void copyAnswer(message.content, message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))} title="Copy answer text">Copy</button>{message.feedbackStatus === "helpful" || message.feedbackStatus === "needs_work" ? <span aria-live="polite">Feedback saved</span> : <><button type="button" onClick={() => void sendFeedback(index, "helpful")} disabled={message.feedbackStatus === "saving"} title="This answer was helpful">👍 Helpful</button><button type="button" onClick={() => { setFeedbackForIndex(feedbackForIndex === index ? null : index); setFeedbackReason("incorrect"); setFeedbackComment(""); }} disabled={message.feedbackStatus === "saving"} title="Tell us what went wrong">👎</button></>}</div>{feedbackForIndex === index && <form className="feedback-panel" onSubmit={(event) => { event.preventDefault(); void sendFeedback(index, "needs_work", feedbackComment); }}><strong>What went wrong?</strong><label><input type="radio" name={"feedback-reason-" + index} value="incorrect" checked={feedbackReason === "incorrect"} onChange={() => setFeedbackReason("incorrect")} /> Incorrect answer</label><label><input type="radio" name={"feedback-reason-" + index} value="outdated" checked={feedbackReason === "outdated"} onChange={() => setFeedbackReason("outdated")} /> Outdated information</label><label><input type="radio" name={"feedback-reason-" + index} value="did_not_follow_instructions" checked={feedbackReason === "did_not_follow_instructions"} onChange={() => setFeedbackReason("did_not_follow_instructions")} /> Didn’t follow my instructions</label><label><input type="radio" name={"feedback-reason-" + index} value="poorly_formatted" checked={feedbackReason === "poorly_formatted"} onChange={() => setFeedbackReason("poorly_formatted")} /> Poorly formatted or unclear</label><label><input type="radio" name={"feedback-reason-" + index} value="other" checked={feedbackReason === "other"} onChange={() => setFeedbackReason("other")} /> Other</label><textarea value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} rows={2} maxLength={2000} placeholder="Add details (optional)" /><div><button type="button" onClick={() => setFeedbackForIndex(null)}>Cancel</button><button type="submit">Send feedback</button></div></form>}
+            {message.role === "user" ? <><div className="user-question">{message.imageUrl && <img src={message.imageUrl} alt="Picture you attached" style={{ display: "block", maxWidth: "240px", maxHeight: "240px", borderRadius: "8px", marginBottom: "6px" }} />}<p>{message.content}</p></div></> :
+            <div className="assistant-response"><div className="response-body"><div className="answer-text">{renderAnswer(message.content, documentResponse, () => void copyAnswer(message.content), message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))}</div>{message.imageUrl && <div className="generated-media"><img src={message.imageUrl} alt="Image generated by Xedrion AI" /><a className="tool-button" href={message.imageUrl} download="xedrion-image.png">Download image</a></div>}{message.downloadUrl && <div className="generated-media"><a className="tool-button" href={message.downloadUrl} download={message.downloadName || "xedrion-analysis.xlsx"}>Download generated file</a></div>}{message.careers && <CareersChatCards cards={message.careers} />}              <div className="response-actions"><button onClick={() => void copyAnswer(message.content, message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))} title="Copy answer text">Copy</button>{message.feedbackStatus === "helpful" || message.feedbackStatus === "needs_work" ? <span aria-live="polite">Feedback saved</span> : <><button type="button" onClick={() => void sendFeedback(index, "helpful")} disabled={message.feedbackStatus === "saving"} title="This answer was helpful">👍 Helpful</button><button type="button" onClick={() => { setFeedbackForIndex(feedbackForIndex === index ? null : index); setFeedbackReason("incorrect"); setFeedbackComment(""); }} disabled={message.feedbackStatus === "saving"} title="Tell us what went wrong">👎</button></>}</div>{feedbackForIndex === index && <form className="feedback-panel" onSubmit={(event) => { event.preventDefault(); void sendFeedback(index, "needs_work", feedbackComment); }}><strong>What went wrong?</strong><label><input type="radio" name={"feedback-reason-" + index} value="incorrect" checked={feedbackReason === "incorrect"} onChange={() => setFeedbackReason("incorrect")} /> Incorrect answer</label><label><input type="radio" name={"feedback-reason-" + index} value="outdated" checked={feedbackReason === "outdated"} onChange={() => setFeedbackReason("outdated")} /> Outdated information</label><label><input type="radio" name={"feedback-reason-" + index} value="did_not_follow_instructions" checked={feedbackReason === "did_not_follow_instructions"} onChange={() => setFeedbackReason("did_not_follow_instructions")} /> Didn’t follow my instructions</label><label><input type="radio" name={"feedback-reason-" + index} value="poorly_formatted" checked={feedbackReason === "poorly_formatted"} onChange={() => setFeedbackReason("poorly_formatted")} /> Poorly formatted or unclear</label><label><input type="radio" name={"feedback-reason-" + index} value="other" checked={feedbackReason === "other"} onChange={() => setFeedbackReason("other")} /> Other</label><textarea value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} rows={2} maxLength={2000} placeholder="Add details (optional)" /><div><button type="button" onClick={() => setFeedbackForIndex(null)}>Cancel</button><button type="submit">Send feedback</button></div></form>}
             </div></div>}
           </div>;
           })}
