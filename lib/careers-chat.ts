@@ -23,12 +23,17 @@ export type CareersChatContext = {
   cards: CareersCards;
 };
 
+type CareersIntent = NonNullable<ReturnType<typeof detectCareersIntent>>;
+
 const SHOWN = 8;
 
 const BASE_INSTRUCTIONS =
   "XEDRUO CAREERS PLUGIN: The user added the Xedruo Careers plugin, so job listings come from the Xedruo Careers website (hireuo.xedruo.com). " +
   "Use only the Xedruo Careers evidence for jobs and companies; never invent any. " +
   "Job cards with links are shown directly below your answer, so do not list URLs. Applying happens on Xedruo Careers. Keep the answer short.";
+
+const FORCED_NOTE =
+  " The user addressed @hireuo directly. If their message is not about jobs or applications, say in one sentence that you can look up jobs and point to applications and saved jobs.";
 
 function jobEvidence(job: CareersJob): EvidenceSource {
   return {
@@ -38,9 +43,15 @@ function jobEvidence(job: CareersJob): EvidenceSource {
   };
 }
 
-export async function getCareersChatContext(request: Request, query: string): Promise<CareersChatContext | null> {
-  const intent = detectCareersIntent(query);
+export async function getCareersChatContext(
+  request: Request,
+  query: string,
+  options: { force?: boolean } = {},
+): Promise<CareersChatContext | null> {
+  const detected = detectCareersIntent(query);
+  const intent: CareersIntent | null = detected ?? (options.force ? ({ kind: "search", q: "" } as CareersIntent) : null);
   if (!intent) return null;
+  const forcedNote = !detected && options.force ? FORCED_NOTE : "";
 
   const user = await verifyUser(request).catch(() => null);
   if (!user || !await isCareersPluginAdded(user.userId)) return null;
@@ -67,7 +78,7 @@ export async function getCareersChatContext(request: Request, query: string): Pr
   if (!result.ok) {
     return {
       sources: [],
-      instructions: BASE_INSTRUCTIONS + " Xedruo Careers could not be reached right now. Tell the user briefly and suggest trying again shortly or opening Xedruo Careers; do not guess.",
+      instructions: BASE_INSTRUCTIONS + " Xedruo Careers could not be reached right now. Tell the user briefly and suggest trying again shortly or opening Xedruo Careers; do not guess." + forcedNote,
       cards: { kind: "search", url: result.url },
     };
   }
@@ -79,7 +90,7 @@ export async function getCareersChatContext(request: Request, query: string): Pr
       (jobs.length
         ? (broadened ? "No jobs matched all of their words, so these are other open jobs for the same place or type; say so. " : "") +
           `Xedruo Careers lists ${result.jobs.length} matching open job(s); ${jobs.length} are shown below. Briefly point out the best matches.`
-        : "Xedruo Careers has no open jobs matching this right now. Say so plainly and suggest a broader search."),
+        : "Xedruo Careers has no open jobs matching this right now. Say so plainly and suggest a broader search.") + forcedNote,
     cards: { kind: "search", jobs, total: result.jobs.length, url: result.url },
   };
 }

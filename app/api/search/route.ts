@@ -7,6 +7,7 @@ import { buildTaskProfileSummary, buildUniversalTaskInstructions, classifyXedrio
 import { detectSportsCategory, fetchStructuredSportsData } from "@/lib/sports-data";
 import { verifyUser } from "@/lib/auth-server";
 import { preparePluginToolMessages } from "@/lib/plugin-tool-orchestrator";
+import { resolveMentions } from "@/lib/plugin-mentions";
 import { getCareersChatContext } from "@/lib/careers-chat";
 import { validateImageInputs, toOpenAiContentParts } from "@/lib/image-input";
 export const runtime = "nodejs";
@@ -539,7 +540,6 @@ async function searchDuckDuckGoInstantAnswer(query: string): Promise<Source[]> {
     return [];
   }
 }
-
 export async function POST(request: NextRequest) {
   const startedAt = Date.now();
   try {
@@ -554,7 +554,7 @@ export async function POST(request: NextRequest) {
     const hasImages = images.length > 0;
 
     const typedQuery = typeof input.query === "string" ? input.query.trim() : "";
-    const query = typedQuery || (hasImages ? "Describe the attached image and explain what it shows." : "");
+    const rawQuery = typedQuery || (hasImages ? "Describe the attached image and explain what it shows." : "");
     const wantsStream = input.stream === true;
     const requestedMode = typeof input.responseMode === "string" ? input.responseMode : "normal";
     const allowedModes = new Set(["normal", "essay", "article", "report", "business_proposal", "professional_letter", "code"]);
@@ -570,8 +570,20 @@ export async function POST(request: NextRequest) {
     const conversation: ConversationTurn[] = Array.isArray(input.conversation)
       ? input.conversation.filter(isConversationTurn).slice(-12).map((m) => ({ role: m.role, content: m.content.slice(0, 2500) }))
       : [];
-    if (!query) return NextResponse.json({ error: "Enter a question to search." }, { status: 400 });
-    if (query.length > 18000) return NextResponse.json({ error: "Your request is too long. Please keep it under 18,000 characters." }, { status: 400 });
+    if (!rawQuery) return NextResponse.json({ error: "Enter a question to search." }, { status: 400 });
+    if (rawQuery.length > 18000) return NextResponse.json({ error: "Your request is too long. Please keep it under 18,000 characters." }, { status: 400 });
+
+    // Plugin mentions: "@gmail what is my recent mail", "@hireuo any new jobs".
+    // Only the signed-in user's own plugins are matched. Anything else stays ordinary text.
+    const mentionResult = !hasImages && rawQuery.includes("@")
+      ? await resolveMentions(request, rawQuery)
+      : ({ kind: "none" } as const);
+    if (mentionResult.kind === "reply") {
+      return NextResponse.json({ answer: mentionResult.answer, sources: [], cached: false, answerMode: "plugin_mention" });
+    }
+    const mention = mentionResult.kind === "mention" ? mentionResult.mention : null;
+    // The question without the @tokens. The chat still shows what the user typed.
+    const query = mention ? mention.query : rawQuery;
 
     // Instant replies for pleasantries: no search, no database, no model call.
     const thanksTalk = /^(ok(ay)?[ ,]+)?(thanks?( you)?( (a lot|so much|very much))?|thank you( (so|very) much)?|cheers)[!.?\s]*$/i;
@@ -582,17 +594,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ answer, sources: [], cached: false, answerMode: "small_talk" });
     }
 
-    // Xedruo Careers plugin: job questions from accounts that added the plugin are answered from Careers.
+    // hireuo plugin: job questions from accounts that added the plugin are answered from hireuo.
     // Null for everyone else (and for non-job questions), so the normal flow below is unchanged for them.
-    const careers = await getCareersChatContext(request, query);
+    // When the user mentioned other plugins but not @hireuo, hireuo stays out of the way.
+    // When the user mentioned @hireuo, the question is always treated as a hireuo question.
+    const careers = mention && !mention.hireuo
+      ? null
+      : await getCareersChatContext(request, query, { force: Boolean(mention?.hireuo) });
 
     const taskProfile = classifyXedrionTask(query);
     const taskInstructions = [buildUniversalTaskInstructions(taskProfile), responseModeInstructions[responseMode] || ""].filter(Boolean).join("\n\n");
     const taskProfileSummary = buildTaskProfileSummary(taskProfile);
     const structuredSport = detectSportsCategory(query) || (getSportsTeamName(query) ? "football" : null);
-    const structuredSportsIntent = Boolean(structuredSport) && /\b(live|score|scores|result|results|last match|latest match|fixture|fixtures|standings|table|today|yesterday|current|latest|recent|news|transfer|injury|injuries|update|updates)\b/i.test(query);
-    // const needsWebSearch = shouldSearchWeb(query) || structuredSportsIntent;
-    const needsWebSearch = !careers && (shouldSearchWeb(query) || structuredSportsIntent);
+    // A mentioned plugin answers the question, so sports lookups and web search stay off.
+    const structuredSportsIntent = !mention && Boolean(structuredSport) && /\b(live|score|scores|result|results|last match|latest match|fixture|fixtures|standings|table|today|yesterday|current|latest|recent|news|transfer|injury|injuries|update|updates)\b/i.test(query);
+    const needsWebSearch = !careers && !mention && (shouldSearchWeb(query) || structuredSportsIntent);
     const latestResultQuestion = isLatestResultQuestion(query);
     const explicitHistoricalQuestion = /\b(19[0-9]{2}|20[01][0-9]|202[0-5])\b/.test(query);
     const freshness = needsWebSearch
@@ -601,7 +617,8 @@ export async function POST(request: NextRequest) {
     const cacheQuery = "xedrion-answer-only-v8:" + responseMode + ": " + query;
     const canUseDb = isDbConfigured();
     // Never answer time-sensitive questions from a saved response: retrieve fresh sources every time.
-    const cached = canUseDb && !conversation.length && !needsWebSearch && !careers && !hasImages ? await getCachedAnswer(cacheQuery) : null;
+    // Plugin-mention answers depend on the user's own data, so they are never cached.
+    const cached = canUseDb && !conversation.length && !needsWebSearch && !careers && !hasImages && !mention ? await getCachedAnswer(cacheQuery) : null;
     if (cached) {
       await incrementCacheHit(cacheQuery);
       return NextResponse.json({ answer: responseMode === "code" ? cached.answer : cleanAnswerText(cached.answer), sources: [], cached: true });
@@ -786,9 +803,7 @@ export async function POST(request: NextRequest) {
         console.error("Owned index query error:", error);
       }
     }
-
     }
-
     // Keep independent candidate sources for internal verification; never expose source material in the answer.
 
     if (needsWebSearch && !sources.length && (latestResultQuestion || isElectionQuery(query))) {
@@ -879,13 +894,14 @@ export async function POST(request: NextRequest) {
       : messages;
 
     // Automatic plugin tool-calling. Signed-in users only; any failure falls back to ordinary generation.
+    // When the user mentioned plugins with @, only those plugins' tools are offered to the model.
     let pluginToolsUsed = false;
     const withPluginTools = async () => {
       if (hasImages) return visionMessages;
       try {
         const user = await verifyUser(request);
         if (!user?.userId) return messages;
-        const prepared = await preparePluginToolMessages(user.userId, messages);
+        const prepared = await preparePluginToolMessages(user.userId, messages, mention ? { pluginIds: mention.pluginIds } : {});
         if (prepared.length > messages.length) pluginToolsUsed = true;
         return prepared.map((m) => ({ ...m, content: m.content ?? "" }));
       } catch (error) {
@@ -909,9 +925,11 @@ export async function POST(request: NextRequest) {
         : "AI providers could not generate an answer. Please try again shortly.",
       status: rateLimited ? 429 : 502,
     });
+    // Notes about mentioned plugins that could not be used (for example one that is turned off) go above the answer.
+    const mentionNotice = mention ? mention.notes.join(" ") : "";
     const finalize = async (text: string) => {
       const finalAnswer = responseMode === "code" ? text.trim() : cleanAnswerText(text);
-      return finalAnswer;
+      return mentionNotice ? mentionNotice + "\n\n" + finalAnswer : finalAnswer;
     };
 
     if (!wantsStream) {
@@ -925,7 +943,6 @@ export async function POST(request: NextRequest) {
       }
       logTiming(generated.provider, generated.firstTokenMs);
       const finalAnswer = await finalize(generated.text);
-      // return NextResponse.json({ answer: finalAnswer, sources: [], cached: false, searchProvider, modelProvider: generated.provider });
       return NextResponse.json({ answer: finalAnswer, sources: [], cached: false, searchProvider, modelProvider: generated.provider, ...(careers ? { careers: careers.cards } : {}) });
     }
 
@@ -949,7 +966,6 @@ export async function POST(request: NextRequest) {
           } else {
             logTiming(generated.provider, generated.firstTokenMs);
             const finalAnswer = await finalize(generated.text);
-            // send({ type: "done", answer: finalAnswer, modelProvider: generated.provider, searchProvider });
             send({ type: "done", answer: finalAnswer, modelProvider: generated.provider, searchProvider, ...(careers ? { careers: careers.cards } : {}) });
           }
         } catch (error) {

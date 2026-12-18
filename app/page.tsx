@@ -6,6 +6,7 @@ import XedrionAuthDialog from "@/components/XedrionAuthDialog";
 import CareersChatCards from "@/components/CareersCards";
 import CareersPluginCard from "@/components/CareersPluginCard";
 import type { CareersCards } from "@/lib/careers-types";
+import { HIREUO_HANDLE, findMentionHandles, pluginHandle } from "@/lib/plugin-handles";
 import * as XLSX from "xlsx";
 import { extractText } from "unpdf";
 
@@ -72,6 +73,30 @@ type ResponseMode = "normal" | "essay" | "article" | "report" | "business_propos
 
 const quickGreeting = /^(hi|hello|hey|good morning|good afternoon|good evening|how are you)[!.?\s]*$/i;
 
+// Plugin mentions: typing "@" in the message box lists the user's active plugins (@gmail, @hireuo).
+type MentionOption = { handle: string; label: string; hint: string };
+
+/** Active plugins the user can address with @, plus hireuo. The server checks that hireuo has been added. */
+function buildMentionOptions(plugins: PluginConnection[]): MentionOption[] {
+  const options: MentionOption[] = [];
+  for (const plugin of plugins) {
+    if (plugin.status !== "connected") continue;
+    const handle = pluginHandle(plugin.name);
+    if (!handle || handle === HIREUO_HANDLE || options.some((option) => option.handle === handle)) continue;
+    options.push({ handle, label: plugin.name, hint: (plugin.tools?.length || 0) + " tools" });
+  }
+  options.push({ handle: HIREUO_HANDLE, label: "hireuo", hint: "Jobs and careers" });
+  return options;
+}
+
+/** The "@partial" word that ends right at the caret, or null when the caret is not in a mention. */
+function findActiveMention(text: string, caret: number): { start: number; partial: string } | null {
+  const before = text.slice(0, caret);
+  const match = before.match(/(^|[\s(])@([a-z0-9_-]{0,40})$/i);
+  if (!match) return null;
+  return { start: before.length - match[2].length - 1, partial: match[2].toLowerCase() };
+}
+
 // Picture input: photos are resized in the browser and sent to /api/search as JPEG data URLs.
 const MAX_IMAGE_EDGE = 1600;
 const MAX_IMAGE_DATA_URL_CHARS = 5_300_000;
@@ -134,58 +159,6 @@ function cleanAnswerText(content: string) {
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-}
-
-// Spoken answers: the provider voice (/api/speak) takes at most 200 characters per request.
-const PROVIDER_VOICE_CHUNK_CHARS = 190;
-const PROVIDER_VOICE_MAX_CHUNKS = 20;
-// Tiny silent clip. Playing it inside the tap unlocks the audio player on phones, so later pieces can play.
-const SILENT_WAV = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
-
-// Voices offered in the dropdown next to each Listen button (must match the list in app/api/speak/route.ts).
-const VOICE_OPTIONS: { id: string; label: string }[] = [
-  { id: "hannah", label: "Hannah" },
-  { id: "autumn", label: "Autumn" },
-  { id: "diana", label: "Diana" },
-  { id: "austin", label: "Austin" },
-  { id: "daniel", label: "Daniel" },
-  { id: "troy", label: "Troy" },
-];
-const DEFAULT_VOICE_ID = "hannah";
-
-/** Splits text into pieces of at most `max` characters, breaking at sentence ends and then at spaces. */
-function splitForSpeech(text: string, max: number): string[] {
-  const sentences = text.match(/[^.!?\n]+[.!?]*/g) || [text];
-  const pieces: string[] = [];
-  for (const raw of sentences) {
-    let sentence = raw.trim();
-    while (sentence.length > max) {
-      let cut = sentence.lastIndexOf(" ", max);
-      if (cut < max / 2) cut = max;
-      pieces.push(sentence.slice(0, cut).trim());
-      sentence = sentence.slice(cut).trim();
-    }
-    if (sentence) pieces.push(sentence);
-  }
-  const chunks: string[] = [];
-  let current = "";
-  for (const piece of pieces) {
-    if (current && (current + " " + piece).length > max) { chunks.push(current); current = piece; }
-    else current = current ? current + " " + piece : piece;
-  }
-  if (current) chunks.push(current);
-  return chunks;
-}
-
-/** Plays one audio URL and resolves true when it finishes, false if it cannot play. */
-function playAudioUrl(player: HTMLAudioElement, url: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const finish = (ok: boolean) => { player.onended = null; player.onerror = null; resolve(ok); };
-    player.onended = () => finish(true);
-    player.onerror = () => finish(false);
-    player.src = url;
-    player.play().catch(() => finish(false));
-  });
 }
 
 function renderAnswer(content: string, documentMode = false, onCopy?: () => void, preserveFormatting = false) {
@@ -291,52 +264,33 @@ export default function Home() {
   const resultsEndRef = useRef<HTMLDivElement>(null);
   const mediaAbortRef = useRef<AbortController | null>(null);
 
-  // Voice: recording, audio upload transcription, and spoken answers.
-  const [recording, setRecording] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
-  const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
-  const audioInput = useRef<HTMLInputElement>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunks = useRef<Blob[]>([]);
-  // Spoken answers: one shared audio player, and a counter that cancels an older reading when a new one starts or stops.
-  const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
-  const speechRunRef = useRef(0);
-  // Chosen voice for spoken answers, remembered in this browser.
-  const [voiceId, setVoiceId] = useState(DEFAULT_VOICE_ID);
-  const voiceIdRef = useRef(DEFAULT_VOICE_ID);
-  // Hands-free mode: tap once to talk, tap again to send, the answer is spoken back, then it listens again.
-  const [handsFree, setHandsFree] = useState(false);
-  const [handsFreeStage, setHandsFreeStage] = useState<"idle" | "listening" | "transcribing" | "thinking" | "speaking">("idle");
-  const handsFreeRef = useRef(false);
-  const handsFreeRunRef = useRef(0);
-  const handsFreeRecorderRef = useRef<MediaRecorder | null>(null);
-  const handsFreeStreamRef = useRef<MediaStream | null>(null);
-  const handsFreeChunksRef = useRef<Blob[]>([]);
+  // Plugin mentions: "@" in the message box opens a list of the user's active plugins.
+  const queryInput = useRef<HTMLTextAreaElement>(null);
+  const [caret, setCaret] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const mentionOptions = hasAccount ? buildMentionOptions(plugins) : [];
+  const activeMention = hasAccount ? findActiveMention(query, caret) : null;
+  const mentionMatches = activeMention && !mentionDismissed ? mentionOptions.filter((option) => option.handle.startsWith(activeMention.partial)).slice(0, 6) : [];
+  const mentionMenuOpen = mentionMatches.length > 0;
+  const safeMentionIndex = Math.min(mentionIndex, Math.max(0, mentionMatches.length - 1));
 
-  useEffect(() => {
-    return () => {
-      speechRunRef.current += 1;
-      handsFreeRef.current = false;
-      handsFreeRunRef.current += 1;
-      try { handsFreeStreamRef.current?.getTracks().forEach((track) => track.stop()); } catch { /* stream may already be closed */ }
-      try { audioPlayerRef.current?.pause(); } catch { /* audio may be unavailable */ }
-      try { window.speechSynthesis?.cancel(); } catch { /* speech may be unavailable */ }
-    };
-  }, []);
-
-  // Restore the saved voice choice.
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem("xedrion-voice");
-      if (saved && VOICE_OPTIONS.some((option) => option.id === saved)) { setVoiceId(saved); voiceIdRef.current = saved; }
-    } catch { /* browser storage may be unavailable */ }
-  }, []);
-
-  function chooseVoice(id: string) {
-    if (!VOICE_OPTIONS.some((option) => option.id === id)) return;
-    setVoiceId(id);
-    voiceIdRef.current = id;
-    try { localStorage.setItem("xedrion-voice", id); } catch { /* browser storage may be unavailable */ }
+  // Replaces the "@partial" word before the caret with the chosen "@handle " and puts the caret after it.
+  function chooseMention(option: MentionOption) {
+    const current = findActiveMention(query, caret);
+    if (!current) return;
+    const before = query.slice(0, current.start);
+    const after = query.slice(caret).replace(/^ /, "");
+    const inserted = "@" + option.handle + " ";
+    const nextCaret = before.length + inserted.length;
+    setQuery(before + inserted + after);
+    setCaret(nextCaret);
+    setMentionIndex(0);
+    setMentionDismissed(false);
+    requestAnimationFrame(() => {
+      const field = queryInput.current;
+      if (field) { field.focus(); field.setSelectionRange(nextCaret, nextCaret); }
+    });
   }
 
   useEffect(() => {
@@ -545,15 +499,12 @@ export default function Home() {
     setChatMenuOpenId(null);
     setAttachmentMenuOpen(false);
     setAttachment(null);
-    stopHandsFree();
-    stopSpeaking();
   }
-  
-  // Sends a question. Returns the answer text when it succeeds (hands-free mode speaks it), or null when it fails.
-  async function search(event?: FormEvent, preset?: string, images?: string[]): Promise<string | null> {
+
+  async function search(event?: FormEvent, preset?: string, images?: string[]) {
     event?.preventDefault();
     const q = (preset ?? query).trim();
-    if (!q || loading || showVideoGate) return null;
+    if (!q || loading || showVideoGate) return;
     const nextPromptCount = promptCount + 1;
     setPromptCount(nextPromptCount);
     try { localStorage.setItem("xedrion-prompt-count", String(nextPromptCount)); } catch {}
@@ -572,7 +523,6 @@ export default function Home() {
       try { await chatFetch("/api/chats/" + chatId + "/messages", "POST", { role: "user", content: q, sources: [] }); }
       catch (error) { console.error("Could not save user message:", error instanceof Error ? error.message : error); }
     }
-    let answerText: string | null = null;
     try {
       let data: SearchResult;
       if (!images?.length && quickGreeting.test(q)) {
@@ -584,7 +534,6 @@ export default function Home() {
         if (!response.ok) throw new Error(payload.error || "I couldn't complete that search. Please try again.");
       }
       setResult(data);
-      answerText = data.answer;
       // setMessages((items) => [...items, { role: "assistant", content: data.answer, sources: data.sources || [], responseMode }]);
       // Job/application cards from the Xedruo Careers plugin ride along with the answer (only for accounts that added it).
       setMessages((items) => [...items, { role: "assistant", content: data.answer, sources: data.sources || [], responseMode, ...(data.careers ? { careers: data.careers } : {}) }]);
@@ -596,7 +545,6 @@ export default function Home() {
       setMessages((items) => { const copy = [...items]; const last = copy[copy.length - 1]; if (last?.role === "user" && last.content === q) copy.pop(); return copy; });
       setError(e instanceof Error ? e.message : "Something went wrong. Please try again.");
     } finally { setLoading(false); }
-    return answerText;
   }
 
   async function copyAnswer(content: string, preserveFormatting = false) {
@@ -621,277 +569,6 @@ export default function Home() {
       }
     }
   }
-
-  // Voice input: sends recorded or uploaded audio to /api/transcribe and puts the text in the question box.
-  async function transcribeAudio(audio: Blob, fileName: string) {
-    setTranscribing(true);
-    setError("");
-    try {
-      const form = new FormData();
-      form.append("audio", audio, fileName);
-      const response = await fetch("/api/transcribe", {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        body: form,
-      });
-      const payload = await response.json().catch(() => ({})) as { text?: string; error?: string };
-      if (!response.ok) throw new Error(payload.error || "Transcription failed. Please try again.");
-      const text = (payload.text || "").trim();
-      if (!text) throw new Error("No speech was detected.");
-      setQuery((current) => current.trim() ? current.trim() + " " + text : text);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Transcription failed. Please try again.");
-    } finally {
-      setTranscribing(false);
-    }
-  }
-
-  async function startRecording() {
-    if (recording || transcribing || handsFreeRef.current) return;
-    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      setError("Voice recording is not supported in this browser.");
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type));
-      const recorder = preferred ? new MediaRecorder(stream, { mimeType: preferred }) : new MediaRecorder(stream);
-      recordedChunks.current = [];
-      recorder.ondataavailable = (event) => { if (event.data.size > 0) recordedChunks.current.push(event.data); };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((track) => track.stop());
-        const type = recorder.mimeType || preferred || "audio/webm";
-        const blob = new Blob(recordedChunks.current, { type });
-        recordedChunks.current = [];
-        mediaRecorderRef.current = null;
-        setRecording(false);
-        if (blob.size > 0) void transcribeAudio(blob, "recording." + (type.includes("mp4") ? "mp4" : "webm"));
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecording(true);
-      setError("");
-    } catch {
-      setError("Microphone access was denied or is unavailable.");
-    }
-  }
-
-  function stopRecording() {
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== "inactive") recorder.stop();
-  }
-
-  // Spoken answers: tries the provider voice (/api/speak) first and falls back to the browser's built-in voice if it fails.
-  function stopSpeaking() {
-    speechRunRef.current += 1;
-    const player = audioPlayerRef.current;
-    if (player) {
-      try { player.pause(); player.removeAttribute("src"); player.load(); } catch { /* audio may be unavailable */ }
-    }
-    try { window.speechSynthesis?.cancel(); } catch { /* speech may be unavailable */ }
-    setSpeakingIndex(null);
-  }
-
-  function speakWithBrowserVoice(chunks: string[], index: number, onFinished?: () => void) {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      setSpeakingIndex((value) => (value === index ? null : value));
-      setActionNotice("Spoken answers are not supported in this browser.");
-      onFinished?.();
-      return;
-    }
-    window.speechSynthesis.cancel();
-    setSpeakingIndex(index);
-    chunks.forEach((chunk, chunkIndex) => {
-      const utterance = new SpeechSynthesisUtterance(chunk);
-      utterance.onerror = () => { setSpeakingIndex((value) => (value === index ? null : value)); if (chunkIndex === chunks.length - 1) onFinished?.(); };
-      if (chunkIndex === chunks.length - 1) utterance.onend = () => { setSpeakingIndex((value) => (value === index ? null : value)); onFinished?.(); };
-      window.speechSynthesis.speak(utterance);
-    });
-  }
-
-  async function playProviderVoice(chunks: string[], index: number, run: number, player: HTMLAudioElement, onFinished?: () => void) {
-    const voice = voiceIdRef.current;
-    const fetchChunk = async (text: string): Promise<string> => {
-      const response = await fetch("/api/speak", {
-        method: "POST",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, voice }),
-      });
-      if (!response.ok) throw new Error("Voice request failed (" + response.status + ").");
-      const blob = await response.blob();
-      if (blob.size === 0) throw new Error("Empty audio.");
-      return URL.createObjectURL(blob);
-    };
-    let pending: Promise<string> = fetchChunk(chunks[0]);
-    pending.catch(() => undefined);
-    for (let position = 0; position < chunks.length; position++) {
-      let url: string;
-      try { url = await pending; }
-      catch {
-        if (run !== speechRunRef.current) return;
-        // The provider voice failed: read the rest with the browser voice.
-        speakWithBrowserVoice(chunks.slice(position), index, onFinished);
-        return;
-      }
-      if (run !== speechRunRef.current) { URL.revokeObjectURL(url); return; }
-      // Start fetching the next piece while this one plays.
-      if (position + 1 < chunks.length) { pending = fetchChunk(chunks[position + 1]); pending.catch(() => undefined); }
-      const played = await playAudioUrl(player, url);
-      URL.revokeObjectURL(url);
-      if (run !== speechRunRef.current) return;
-      if (!played) { speakWithBrowserVoice(chunks.slice(position), index, onFinished); return; }
-    }
-    if (run === speechRunRef.current) {
-      setSpeakingIndex((value) => (value === index ? null : value));
-      onFinished?.();
-    }
-  }
-
-  // Speaks an answer. `onFinished` runs when the reading ends normally (hands-free mode uses it to listen again).
-  function speakAnswer(content: string, index: number, onFinished?: () => void) {
-    if (!onFinished && speakingIndex === index) { stopSpeaking(); return; }
-    stopSpeaking();
-    const text = cleanAnswerText(content);
-    if (!text) { onFinished?.(); return; }
-    const chunks = splitForSpeech(text, PROVIDER_VOICE_CHUNK_CHARS);
-    if (!chunks.length) { onFinished?.(); return; }
-    // Very long answers use the browser voice so one tap cannot trigger a large number of provider requests.
-    if (chunks.length > PROVIDER_VOICE_MAX_CHUNKS) { speakWithBrowserVoice(chunks, index, onFinished); return; }
-    const run = speechRunRef.current;
-    const player = audioPlayerRef.current ?? new Audio();
-    audioPlayerRef.current = player;
-    // Unlock audio playback inside the tap (needed on phones), then play the real pieces as they arrive.
-    player.src = SILENT_WAV;
-    void player.play().catch(() => undefined);
-    setSpeakingIndex(index);
-    void playProviderVoice(chunks, index, run, player, onFinished);
-  }
-
-  // Hands-free mode. Tap the button to start listening, tap again to send what you said, hear the answer, then it listens again.
-  function stopHandsFree() {
-    handsFreeRef.current = false;
-    handsFreeRunRef.current += 1;
-    const recorder = handsFreeRecorderRef.current;
-    handsFreeRecorderRef.current = null;
-    if (recorder) {
-      recorder.onstop = null;
-      try { if (recorder.state !== "inactive") recorder.stop(); } catch { /* recorder may already be stopped */ }
-    }
-    try { handsFreeStreamRef.current?.getTracks().forEach((track) => track.stop()); } catch { /* stream may already be closed */ }
-    handsFreeStreamRef.current = null;
-    handsFreeChunksRef.current = [];
-    setHandsFree(false);
-    setHandsFreeStage("idle");
-    stopSpeaking();
-  }
-
-  // Sends the recorded audio for transcription and returns the text, or "" when nothing usable came back.
-  async function transcribeForHandsFree(audio: Blob, fileName: string): Promise<string> {
-    const form = new FormData();
-    form.append("audio", audio, fileName);
-    const response = await fetch("/api/transcribe", { method: "POST", credentials: "same-origin", cache: "no-store", body: form });
-    const payload = await response.json().catch(() => ({})) as { text?: string; error?: string };
-    if (!response.ok) throw new Error(payload.error || "Transcription failed. Please try again.");
-    return (payload.text || "").trim();
-  }
-
-  // Runs after a recording stops: transcribe, send the question, speak the answer, then listen again.
-  async function handleHandsFreeRecording(blob: Blob, fileName: string, run: number) {
-    if (run !== handsFreeRunRef.current || !handsFreeRef.current) return;
-    setHandsFreeStage("transcribing");
-    let text = "";
-    try {
-      text = await transcribeForHandsFree(blob, fileName);
-    } catch (e) {
-      if (run !== handsFreeRunRef.current) return;
-      setError(e instanceof Error ? e.message : "Transcription failed. Please try again.");
-      stopHandsFree();
-      return;
-    }
-    if (run !== handsFreeRunRef.current || !handsFreeRef.current) return;
-    if (!text) {
-      // Nothing was heard: keep the mode on and listen again.
-      setActionNotice("I didn't hear anything. Listening again.");
-      void beginHandsFreeListening();
-      return;
-    }
-    setHandsFreeStage("thinking");
-    const answer = await search(undefined, text);
-    if (run !== handsFreeRunRef.current || !handsFreeRef.current) return;
-    if (!answer) {
-      // The search failed and already showed its own error message, so leave hands-free mode.
-      stopHandsFree();
-      return;
-    }
-    setHandsFreeStage("speaking");
-    // Speak the answer with the chosen voice. When it finishes, listen again.
-    speakAnswer(answer, -1, () => {
-      if (run !== handsFreeRunRef.current || !handsFreeRef.current) return;
-      void beginHandsFreeListening();
-    });
-  }
-
-  async function beginHandsFreeListening() {
-    if (!handsFreeRef.current) return;
-    const run = handsFreeRunRef.current;
-    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      setError("Voice recording is not supported in this browser.");
-      stopHandsFree();
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!handsFreeRef.current || run !== handsFreeRunRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
-      const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type));
-      const recorder = preferred ? new MediaRecorder(stream, { mimeType: preferred }) : new MediaRecorder(stream);
-      handsFreeChunksRef.current = [];
-      recorder.ondataavailable = (event) => { if (event.data.size > 0) handsFreeChunksRef.current.push(event.data); };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((track) => track.stop());
-        handsFreeStreamRef.current = null;
-        handsFreeRecorderRef.current = null;
-        const type = recorder.mimeType || preferred || "audio/webm";
-        const blob = new Blob(handsFreeChunksRef.current, { type });
-        handsFreeChunksRef.current = [];
-        if (blob.size === 0) {
-          if (run === handsFreeRunRef.current && handsFreeRef.current) void beginHandsFreeListening();
-          return;
-        }
-        void handleHandsFreeRecording(blob, "recording." + (type.includes("mp4") ? "mp4" : "webm"), run);
-      };
-      handsFreeStreamRef.current = stream;
-      handsFreeRecorderRef.current = recorder;
-      recorder.start();
-      setHandsFreeStage("listening");
-      setError("");
-    } catch {
-      setError("Microphone access was denied or is unavailable.");
-      stopHandsFree();
-    }
-  }
-
-  // The hands-free button: first tap starts listening, a tap while listening sends it, a tap at any other time turns the mode off.
-  function toggleHandsFree() {
-    if (!handsFreeRef.current) {
-      if (recording || transcribing || loading || toolLoading) return;
-      stopSpeaking();
-      handsFreeRef.current = true;
-      handsFreeRunRef.current += 1;
-      setHandsFree(true);
-      void beginHandsFreeListening();
-      return;
-    }
-    if (handsFreeStage === "listening") {
-      const recorder = handsFreeRecorderRef.current;
-      if (recorder && recorder.state !== "inactive") recorder.stop();
-      return;
-    }
-    stopHandsFree();
-  }
-  
   async function sendFeedback(index: number, rating: "helpful" | "needs_work", feedbackNote = "") {
     const message = messages[index];
     if (!message || message.role !== "assistant" || message.feedbackStatus) return;
@@ -1013,9 +690,13 @@ export default function Home() {
     }
     if (!prompt.trim()) return;
     const stopOrPraise = /^(stop|cancel|thanks|thank you|love it|i like it|looks good|perfect|great|nice|that's good)[.!\s]*$/i.test(prompt);
-    const imageIntent = !stopOrPraise && /\b(generate|create|draw|make|design|produce|render|show me|give me)\b/i.test(prompt) &&
+    // A message that addresses one of the user's plugins with @ always goes to chat, not to image or file generation.
+    const mentioned = findMentionHandles(prompt).some((handle) => mentionOptions.some((option) => option.handle === handle));
+    const imageIntent = !stopOrPraise && !mentioned && /\b(generate|create|draw|make|design|produce|render|show me|give me)\b/i.test(prompt) &&
       /\b(image|picture|photo|illustration|artwork|poster|product shot|product image|commerce|commercial|advert|ad creative|logo|banner|thumbnail|cover art)\b/i.test(prompt);
-    if (imageIntent) {
+    if (mentioned) {
+      void search(undefined, prompt);
+    } else if (imageIntent) {
       setToolMode("image");
       void runMediaTool("image", prompt);
     } else if (isFileGenerationIntent(prompt)) {
@@ -1171,7 +852,8 @@ export default function Home() {
     setTopActionsOpen(false);
     setActionNotice("Chat deleted.");
   }
-    async function pluginRequest(path: string, method = "GET", body?: unknown) {
+
+  async function pluginRequest(path: string, method = "GET", body?: unknown) {
     const response = await fetch(path, {
       method,
       credentials: "same-origin",
@@ -1338,7 +1020,7 @@ export default function Home() {
     } catch (error) { setPluginError(error instanceof Error ? error.message : "Could not connect to this MCP server."); }
     finally { setPluginBusy(false); }
   }
-    async function changePluginStatus(plugin: PluginConnection) {
+  async function changePluginStatus(plugin: PluginConnection) {
     setPluginBusy(true); setPluginError(""); setPluginNotice("");
     try {
       const status = plugin.status === "disabled" ? "connected" : "disabled";
@@ -1448,7 +1130,7 @@ export default function Home() {
 
   // Keep the AI search workspace available to guests. Central Xedruo authentication
   // enables account-linked features, but must never block the core search interface.
-        return (
+    return (
     <main className={`app-shell ${menuOpen ? "menu-open" : ""}`}>
       <header className="topbar">
         <div className="brand-area brand-area-stacked">
@@ -1486,7 +1168,6 @@ export default function Home() {
       <input ref={cameraInput} className="hidden-file-input" type="file" accept="image/*" capture="environment" onChange={(e) => setAttachment(e.target.files?.[0] ?? null)} />
       <input ref={photoInput} className="hidden-file-input" type="file" accept="image/*" onChange={(e) => setAttachment(e.target.files?.[0] ?? null)} />
       <input ref={fileInput} className="hidden-file-input" type="file" accept=".pdf,.doc,.docx,.txt,.csv,.xls,.xlsx,.ppt,.pptx,.json,.md,image/*" onChange={(e) => setAttachment(e.target.files?.[0] ?? null)} />
-      <input ref={audioInput} className="hidden-file-input" type="file" accept="audio/*" onChange={(e) => { const picked = e.target.files?.[0]; e.target.value = ""; if (picked) void transcribeAudio(picked, picked.name || "audio.webm"); }} />
       <section className="main-content">
         {activeView === "User" || activeView === "Referral" ? <section className="account-workspace"><h1>{activeView === "Referral" ? "Referral" : "User account"}</h1><p>{accountEmail || "Sign in to your Xedrion AI account."}</p>{activeView === "Referral" && <p>Your referral tools will appear here when your referral programme is enabled.</p>}{!accountEmail ? <button className="plugin-refresh" onClick={() => setAuthDialogOpen(true)}>Sign in or create account</button> : <button className="plugin-refresh" onClick={() => void signOutXedrion()}>Sign out</button>}</section> : activeView === "Plug-in" ? <section className="plugin-workspace">
           {/* <div className="plugin-heading"><div><span className="plugin-eyebrow">XEDRION CONNECT</span><h1>Plugin marketplace</h1><p>Connect MCP-compatible tools to your Xedrion workspace. Each connection belongs to your signed-in account.</p></div><button type="button" className="plugin-refresh" onClick={() => void loadPlugins()} disabled={pluginBusy}>Refresh</button></div> */}
@@ -1616,7 +1297,6 @@ export default function Home() {
           <CareersPluginCard hasAccount={hasAccount} onSignIn={() => setAuthDialogOpen(true)} />
         </section> : <>
 
-
         {!bannerDismissed && messages.length === 0 && <div className="xedrion-ad-banner" role="complementary" aria-label="Sponsored placement">
           <div><span className="ad-label">Sponsored</span><strong>Support free AI search</strong><p>Explore partner offers while keeping your AI chat available.</p></div>
           <button type="button" onClick={dismissAdBanner} aria-label="Dismiss sponsored banner">×</button>
@@ -1624,7 +1304,38 @@ export default function Home() {
         {authError && <div className="notice error"><p>{authError}</p></div>}
         <form className="composer" onSubmit={(e) => { e.preventDefault(); submitComposer(); }}>
           <label className="sr-only" htmlFor="query">Message</label>
-          <textarea id="query" rows={2} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!loading && !toolLoading) void submitComposer(); } }} placeholder={toolMode === "image" ? "Describe the image to generate..." : toolMode === "video" ? "Describe the video to create..." : toolMode === "file" ? "Enter the document content or spreadsheet rows..." : "Ask anything..."} />
+          <textarea
+            id="query"
+            ref={queryInput}
+            rows={2}
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length); setMentionIndex(0); setMentionDismissed(false); }}
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            onKeyDown={(e) => {
+              if (mentionMenuOpen) {
+                if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex((safeMentionIndex + 1) % mentionMatches.length); return; }
+                if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex((safeMentionIndex - 1 + mentionMatches.length) % mentionMatches.length); return; }
+                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); chooseMention(mentionMatches[safeMentionIndex]); return; }
+                if (e.key === "Escape") { e.preventDefault(); setMentionDismissed(true); return; }
+              }
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!loading && !toolLoading) void submitComposer(); }
+            }}
+            placeholder={toolMode === "image" ? "Describe the image to generate..." : toolMode === "video" ? "Describe the video to create..." : toolMode === "file" ? "Enter the document content or spreadsheet rows..." : hasAccount ? "Ask anything... (type @ to use a plugin)" : "Ask anything..."}
+          />
+          {mentionMenuOpen && <div role="listbox" aria-label="Your plugins" style={{ border: "1px solid #dadce0", borderRadius: "10px", background: "#ffffff", color: "#1f1f1f", boxShadow: "0 4px 14px rgba(0,0,0,0.12)", margin: "6px 0", maxHeight: "220px", overflowY: "auto" }}>
+            {mentionMatches.map((option, index) => <button
+              type="button"
+              role="option"
+              aria-selected={index === safeMentionIndex}
+              key={option.handle}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => chooseMention(option)}
+              onMouseEnter={() => setMentionIndex(index)}
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", width: "100%", padding: "8px 12px", border: "none", background: index === safeMentionIndex ? "#e8f0fe" : "transparent", color: "#1f1f1f", textAlign: "left", cursor: "pointer", font: "inherit" }}
+            ><strong>@{option.handle}</strong><small style={{ opacity: 0.7 }}>{option.hint}</small></button>)}
+          </div>}
           <div className="composer-bottom">
             <div className="composer-tools attachment-tools">
               <div className="attachment-anchor">
@@ -1633,14 +1344,8 @@ export default function Home() {
                   <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); cameraInput.current?.click(); }}> <span>◉</span> Upload from camera</button>
                   <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); photoInput.current?.click(); }}><span>▧</span> Photo</button>
                   <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInput.current?.click(); }}><span>▤</span> File</button>
-                  <button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); audioInput.current?.click(); }}><span>♪</span> Audio</button>
                 </div>}
               </div>
-              <button type="button" className="plus-button" aria-label={recording ? "Stop recording" : "Record voice message"} title={recording ? "Stop recording" : "Record voice message"} onClick={() => { if (recording) stopRecording(); else void startRecording(); }} disabled={!recording && (loading || toolLoading || transcribing || handsFree)} style={recording ? { background: "#d93025", color: "#ffffff" } : undefined}>{recording ? "■" : "🎤"}</button>
-              <button type="button" className="plus-button" aria-label={handsFree ? "Turn off hands-free mode" : "Start hands-free mode"} title={handsFree ? (handsFreeStage === "listening" ? "Tap to send what you said" : "Tap to turn off hands-free mode") : "Hands-free mode: talk and hear the answer"} onClick={toggleHandsFree} disabled={!handsFree && (recording || transcribing || loading || toolLoading)} style={handsFree ? { background: "#1a73e8", color: "#ffffff" } : undefined}>{handsFree ? "■" : "🎧"}</button>
-              {recording && <small role="status">Recording… tap ■ to stop</small>}
-              {transcribing && <small role="status">Transcribing…</small>}
-              {handsFree && <small role="status">{handsFreeStage === "listening" ? "Listening… tap ■ to send" : handsFreeStage === "transcribing" ? "Transcribing…" : handsFreeStage === "thinking" ? "Thinking…" : handsFreeStage === "speaking" ? "Speaking… tap ■ to stop" : "Hands-free on"}</small>}
             </div>
             {toolMode === "file" && <div className="file-options"><input aria-label="File title" value={fileTitle} onChange={(e) => setFileTitle(e.target.value)} placeholder="File title" /><select aria-label="File format" value={fileFormat} onChange={(e) => setFileFormat(e.target.value as FileFormat)}><option value="pdf">PDF</option><option value="xlsx">Excel (.xlsx)</option><option value="docx">Word (.docx)</option><option value="pptx">PowerPoint (.pptx)</option><option value="csv">CSV</option><option value="txt">TXT</option><option value="md">Markdown</option><option value="json">JSON</option></select></div>}<button className="send-button" type="button" onClick={() => { if (toolMode === "search" || toolMode === "image") void submitComposer(); else void runMediaTool(); }} disabled={(!query.trim() && !attachment) || loading || toolLoading} aria-label={toolMode === "search" ? "Send message" : "Generate"}>{loading || toolLoading ? <span className="spinner" /> : <span>↑</span>}</button>
           </div>
@@ -1660,7 +1365,8 @@ export default function Home() {
             const documentResponse = message.role === "assistant" && message.content.length > 500 && (Boolean(message.responseMode && message.responseMode !== "normal" && message.responseMode !== "code") || /\b(essay|article|report|proposal|business plan|research paper|formal letter|application letter|speech|memo|assignment|write-up)\b/i.test(previousUserPrompt));
             return <div className="response-wrap" key={index}>
             {message.role === "user" ? <><div className="user-question">{message.imageUrl && <img src={message.imageUrl} alt="Picture you attached" style={{ display: "block", maxWidth: "240px", maxHeight: "240px", borderRadius: "8px", marginBottom: "6px" }} />}<p>{message.content}</p></div></> :
-            <div className="assistant-response"><div className="response-body"><div className="answer-text">{renderAnswer(message.content, documentResponse, () => void copyAnswer(message.content), message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))}</div>{message.imageUrl && <div className="generated-media"><img src={message.imageUrl} alt="Image generated by Xedrion AI" /><a className="tool-button" href={message.imageUrl} download="xedrion-image.png">Download image</a></div>}{message.downloadUrl && <div className="generated-media"><a className="tool-button" href={message.downloadUrl} download={message.downloadName || "xedrion-analysis.xlsx"}>Download generated file</a></div>}{message.careers && <CareersChatCards cards={message.careers} />}              <div className="response-actions"><button onClick={() => void copyAnswer(message.content, message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))} title="Copy answer text">Copy</button><button type="button" onClick={() => speakAnswer(message.content, index)} title="Read this answer aloud">{speakingIndex === index ? "■ Stop" : "🔊 Listen"}</button><select aria-label="Voice for spoken answers" title="Choose a voice" value={voiceId} onChange={(event) => chooseVoice(event.target.value)}>{VOICE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select>{message.feedbackStatus === "helpful" || message.feedbackStatus === "needs_work" ? <span aria-live="polite">Feedback saved</span> : <><button type="button" onClick={() => void sendFeedback(index, "helpful")} disabled={message.feedbackStatus === "saving"} title="This answer was helpful">👍 Helpful</button><button type="button" onClick={() => { setFeedbackForIndex(feedbackForIndex === index ? null : index); setFeedbackReason("incorrect"); setFeedbackComment(""); }} disabled={message.feedbackStatus === "saving"} title="Tell us what went wrong">👎</button></>}</div>{feedbackForIndex === index && <form className="feedback-panel" onSubmit={(event) => { event.preventDefault(); void sendFeedback(index, "needs_work", feedbackComment); }}><strong>What went wrong?</strong><label><input type="radio" name={"feedback-reason-" + index} value="incorrect" checked={feedbackReason === "incorrect"} onChange={() => setFeedbackReason("incorrect")} /> Incorrect answer</label><label><input type="radio" name={"feedback-reason-" + index} value="outdated" checked={feedbackReason === "outdated"} onChange={() => setFeedbackReason("outdated")} /> Outdated information</label><label><input type="radio" name={"feedback-reason-" + index} value="did_not_follow_instructions" checked={feedbackReason === "did_not_follow_instructions"} onChange={() => setFeedbackReason("did_not_follow_instructions")} /> Didn’t follow my instructions</label><label><input type="radio" name={"feedback-reason-" + index} value="poorly_formatted" checked={feedbackReason === "poorly_formatted"} onChange={() => setFeedbackReason("poorly_formatted")} /> Poorly formatted or unclear</label><label><input type="radio" name={"feedback-reason-" + index} value="other" checked={feedbackReason === "other"} onChange={() => setFeedbackReason("other")} /> Other</label><textarea value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} rows={2} maxLength={2000} placeholder="Add details (optional)" /><div><button type="button" onClick={() => setFeedbackForIndex(null)}>Cancel</button><button type="submit">Send feedback</button></div></form>}
+            <div className="assistant-response"><div className="response-body"><div className="answer-text">{renderAnswer(message.content, documentResponse, () => void copyAnswer(message.content), message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))}</div>{message.imageUrl && <div className="generated-media"><img src={message.imageUrl} alt="Image generated by Xedrion AI" /><a className="tool-button" href={message.imageUrl} download="xedrion-image.png">Download image</a></div>}{message.downloadUrl && <div className="generated-media"><a className="tool-button" href={message.downloadUrl} download={message.downloadName || "xedrion-analysis.xlsx"}>Download generated file</a></div>}{message.careers && <CareersChatCards cards={message.careers} />}
+              <div className="response-actions"><button onClick={() => void copyAnswer(message.content, message.responseMode === "code" || /\b(code|coding|debug|program|typescript|javascript|python|sql|function|script|repository)\b/i.test(previousUserPrompt))} title="Copy answer text">Copy</button>{message.feedbackStatus === "helpful" || message.feedbackStatus === "needs_work" ? <span aria-live="polite">Feedback saved</span> : <><button type="button" onClick={() => void sendFeedback(index, "helpful")} disabled={message.feedbackStatus === "saving"} title="This answer was helpful">👍 Helpful</button><button type="button" onClick={() => { setFeedbackForIndex(feedbackForIndex === index ? null : index); setFeedbackReason("incorrect"); setFeedbackComment(""); }} disabled={message.feedbackStatus === "saving"} title="Tell us what went wrong">👎</button></>}</div>{feedbackForIndex === index && <form className="feedback-panel" onSubmit={(event) => { event.preventDefault(); void sendFeedback(index, "needs_work", feedbackComment); }}><strong>What went wrong?</strong><label><input type="radio" name={"feedback-reason-" + index} value="incorrect" checked={feedbackReason === "incorrect"} onChange={() => setFeedbackReason("incorrect")} /> Incorrect answer</label><label><input type="radio" name={"feedback-reason-" + index} value="outdated" checked={feedbackReason === "outdated"} onChange={() => setFeedbackReason("outdated")} /> Outdated information</label><label><input type="radio" name={"feedback-reason-" + index} value="did_not_follow_instructions" checked={feedbackReason === "did_not_follow_instructions"} onChange={() => setFeedbackReason("did_not_follow_instructions")} /> Didn’t follow my instructions</label><label><input type="radio" name={"feedback-reason-" + index} value="poorly_formatted" checked={feedbackReason === "poorly_formatted"} onChange={() => setFeedbackReason("poorly_formatted")} /> Poorly formatted or unclear</label><label><input type="radio" name={"feedback-reason-" + index} value="other" checked={feedbackReason === "other"} onChange={() => setFeedbackReason("other")} /> Other</label><textarea value={feedbackComment} onChange={(event) => setFeedbackComment(event.target.value)} rows={2} maxLength={2000} placeholder="Add details (optional)" /><div><button type="button" onClick={() => setFeedbackForIndex(null)}>Cancel</button><button type="submit">Send feedback</button></div></form>}
             </div></div>}
           </div>;
           })}

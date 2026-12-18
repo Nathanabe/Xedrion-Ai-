@@ -25,6 +25,11 @@ type PluginRow = {
   tools: unknown;
 };
 
+export type PluginToolOptions = {
+  /** When set, only these connected plugins are used (the user addressed them with @). */
+  pluginIds?: string[];
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -71,24 +76,38 @@ function makeModelToolName(pluginId: string, toolName: string): string {
   return prefix + safeName.slice(0, availableLength);
 }
 
+/** Adds an extra system instruction right after the main system message. */
+function withSystemNote(messages: ModelToolMessage[], note: string): ModelToolMessage[] {
+  const next = [...messages];
+  next.splice(next[0]?.role === "system" ? 1 : 0, 0, { role: "system", content: note });
+  return next;
+}
+
 export async function preparePluginToolMessages(
   userId: string,
   messages: ModelToolMessage[],
+  options: PluginToolOptions = {},
 ): Promise<ModelToolMessage[]> {
   if (!userId) return messages;
+
+  // Set when the user addressed specific plugins with @; null means every connected plugin.
+  const onlyPlugins = options.pluginIds ? new Set(options.pluginIds) : null;
+  if (onlyPlugins && onlyPlugins.size === 0) return messages;
 
   const db = getDb();
   if (!db) return messages;
 
   try {
     // Scoped to the authenticated account and to connected plugins only.
-    const plugins = (await db`
+    const rows = (await db`
       select id, name, server_url, tools
       from xedrion_plugin_connections
       where account_id = ${userId}
         and status = 'connected'
       order by created_at asc
     `) as unknown as PluginRow[];
+
+    const plugins = onlyPlugins ? rows.filter((row) => onlyPlugins.has(row.id)) : rows;
 
     const modelTools: ModelToolDefinition[] = [];
     const registeredTools = new Map<string, RegisteredTool>();
@@ -155,10 +174,23 @@ export async function preparePluginToolMessages(
       }
     }
 
-    if (modelTools.length === 0) return messages;
+    const addressedLabel = plugins.map((plugin) => plugin.name).join(", ") || "the plugin";
+
+    if (modelTools.length === 0) {
+      if (!onlyPlugins) return messages;
+      return withSystemNote(
+        messages,
+        `The user addressed ${addressedLabel} directly with @, but it has no read-only tools that Xedrion can use. Tell the user plainly that you cannot read from it in chat. Do not guess or invent its data.`,
+      );
+    }
 
     const modelConfigs = getXedrionModelConfigs();
-    const workingMessages = [...messages];
+    const workingMessages = onlyPlugins
+      ? withSystemNote(
+          messages,
+          `The user addressed ${addressedLabel} directly with @. Use that plugin's tools to fetch what they asked for, then answer only from the tool results. If a tool fails or returns nothing, say so plainly. Never invent data from the plugin.`,
+        )
+      : [...messages];
     let executedCalls = 0;
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {

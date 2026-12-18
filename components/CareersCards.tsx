@@ -3,8 +3,8 @@
 import type { CareersCards as Cards, CareersJob } from "@/lib/careers-types";
 
 /**
- * Job cards from the Xedruo Careers plugin, used under chat answers and in the
- * plugin marketplace card. Each links to the job on Xedruo Careers, where
+ * Job cards from the hireuo plugin, used under chat answers and in the
+ * plugin marketplace card. Each links to the job on hireuo, where
  * people apply.
  */
 
@@ -25,15 +25,15 @@ export function CareersJobList({ jobs }: { jobs: CareersJob[] }) {
   </div>;
 }
 
-/** Cards shown under a chat answer that came from the Xedruo Careers plugin. */
+/** Cards shown under a chat answer that came from the hireuo plugin. */
 export default function CareersChatCards({ cards }: { cards: Cards }) {
   const hasJobs = Boolean(cards.jobs?.length);
   if (!hasJobs && !cards.url) return null;
-  const link = cards.kind === "applications" ? "Open your applications on Xedruo Careers ↗"
-    : cards.kind === "saved" ? "Open your saved jobs on Xedruo Careers ↗"
-    : "See all results on Xedruo Careers ↗";
-  return <section className="careers-chat-cards" aria-label="Results from Xedruo Careers">
-    {hasJobs && <div className="careers-chat-heading"><strong>From Xedruo Careers</strong>{typeof cards.total === "number" && <small>{cards.total} matching job{cards.total === 1 ? "" : "s"}</small>}</div>}
+  const link = cards.kind === "applications" ? "Open your applications on hireuo ↗"
+    : cards.kind === "saved" ? "Open your saved jobs on hireuo ↗"
+    : "See all results on hireuo ↗";
+  return <section className="careers-chat-cards" aria-label="Results from hireuo">
+    {hasJobs && <div className="careers-chat-heading"><strong>From hireuo</strong>{typeof cards.total === "number" && <small>{cards.total} matching job{cards.total === 1 ? "" : "s"}</small>}</div>}
     {hasJobs && <CareersJobList jobs={cards.jobs || []} />}
     {cards.url && <div className="careers-chat-links"><a href={cards.url} target="_blank" rel="noreferrer">{link}</a></div>}
   </section>;
